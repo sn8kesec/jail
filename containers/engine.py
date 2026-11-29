@@ -238,15 +238,15 @@ class PodmanEngine:
         result = self.run('container', 'inspect', *ids, check=False)
         if result.returncode != 0:
             raise EngineCommandError((result.stderr or '').strip())
+        # A container that stopped fails the command. Anything wrong with a reply that succeeded isn't tried again.
         try:
             rows = json.loads(result.stdout)
         except ValueError as exc:
-            raise EngineCommandError('Podman returned unreadable inspect output') from exc
+            raise ValueError('Podman returned unreadable inspect output') from exc
         rows = rows if isinstance(rows, list) and all(isinstance(row, dict) for row in rows) else []
         found = {str(row.get('Id') or '') for row in rows}
         missing = [wanted for wanted in ids if not any(full.startswith(wanted) for full in found)]
         if missing or len(found) != len(ids) or len(rows) != len(ids):
-            # Not EngineCommandError: a container that stopped fails the command, so this isn't tried again.
             raise ValueError(f'Podman returned no record of {", ".join(missing) or "some containers"}')
         return rows
 

@@ -157,8 +157,9 @@ def test_engine_contract_reports_its_own_failures(mod, backend_factory):
             call()
     assert backend.inspect_containers(iter(())) == []
     unreadable = backend_factory(lambda *args, **kwargs: done('not json'))
-    with pytest.raises(mod.engine.EngineCommandError, match='unreadable'):
+    with pytest.raises(ValueError, match='unreadable') as error:
         unreadable.inspect_containers(['c1'])
+    assert not isinstance(error.value, mod.engine.EngineCommandError)  # so running_containers doesn't try again
 
 
 # ---- Podman adapter CLI and JSON contract -----------------------------------------------------------
