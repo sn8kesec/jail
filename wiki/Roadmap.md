@@ -11,3 +11,5 @@ Planned work after the initial public release, in rough order. These are plans r
 | Docker parity | Add Docker as an opt-in backend alongside default Podman, qualifying rootless Docker Engine on Linux, rootless Docker Engine on WSL2, and Docker Desktop Linux containers (under its separate VM trust boundary) each against the full isolation suite. |
 | Additional harnesses and apps | Add terminal and Agent Client Protocol (ACP) harnesses (starting with Grok Build and Toad, later GitHub Copilot CLI), then qualify desktop routes (Antigravity Remote SSH, OpenCode loopback server, Cursor, and VS Code Remote SSH) one surface at a time. |
 | Controlled web search broker | Prototype an opt-in, query-only search broker with host-side per-query approval and a destination-restricted egress gateway. When enabled, disable provider built-in search in shared containers and relay-mode temporary runs, and mark providers unqualified for controlled search if native search cannot be disabled and verified. |
+
+[Back to Wiki Home](Home.md)
