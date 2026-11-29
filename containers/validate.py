@@ -14,6 +14,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import engine as engine_mod
 from podman import docker
 
 # Files the images copy from containers/ (Containerfile: COPY containers/ /opt/agent-environment/); their
@@ -113,7 +114,7 @@ def image(tag, kind, root):
     }
     # The runtime's own restrictions: no network, read-only root, no capabilities, no privilege gain, and
     # your user (docker() adds --userns=keep-id), so a check that passes here also holds when Jail runs it.
-    run = docker(
+    run = engine_mod.default_engine(runner=docker).run(
         'run',
         '--rm',
         '--network=none',

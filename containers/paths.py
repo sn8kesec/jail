@@ -11,7 +11,8 @@ import shlex
 import stat
 from pathlib import Path
 
-from podman import connection_args, local_engine_offline
+from engine import EngineCommandError
+from podman import connection_args
 
 
 # Container paths a project cannot also be mounted over; such projects open at /workspace instead.
@@ -244,8 +245,8 @@ def passed_through(path):
     return out
 
 
-def running_containers(docker, *, name=None, allow_offline=False):
-    """`podman inspect` of every running Jail container: shared project containers, their sidecars and --temp runs.
+def running_containers(engine, *, name=None, allow_offline=False):
+    """The inspect record of every running Jail container: shared project containers, their sidecars and --temp runs.
     Fails closed: a launch that can't list or inspect them doesn't start. A container that stops between listing
     and inspecting makes `inspect` fail, so that's tried again once with a fresh list before giving up.
     Status commands may opt in to treating a local engine known to be offline as empty."""
@@ -254,26 +255,22 @@ def running_containers(docker, *, name=None, allow_offline=False):
         ids = []
         for selection in filters:
             try:
-                listed = docker('ps', '-q', '--filter', selection, check=False)
+                ids += engine.list_containers(filters=(selection,))
             except FileNotFoundError as exc:
-                if allow_offline and local_engine_offline(docker):
+                if allow_offline and engine.is_local_offline():
                     return []
                 raise ValueError('Podman is not installed where Jail looks for it') from exc
-            if listed.returncode:
-                if allow_offline and local_engine_offline(docker):
+            except EngineCommandError as exc:
+                if allow_offline and engine.is_local_offline():
                     return []
-                raise ValueError(f"Can't list running Jail containers: {listed.stderr.strip()}")
-            ids += listed.stdout.split()
+                raise ValueError(f"Can't list running Jail containers: {exc}") from exc
         if not ids:
             return []
-        inspected = docker('inspect', *dict.fromkeys(ids), check=False)
-        if inspected.returncode == 0:
-            break
-    else:
-        raise ValueError(
-            f"Can't inspect running Jail containers to check what they can write: {inspected.stderr.strip()}"
-        )
-    return json.loads(inspected.stdout or '[]')
+        try:
+            return engine.inspect_containers(dict.fromkeys(ids))
+        except EngineCommandError as exc:
+            if attempt:
+                raise ValueError(f"Can't inspect running Jail containers to check what they can write: {exc}") from exc
 
 
 def container_name(info):
@@ -367,7 +364,7 @@ def machine_lock():
     return hold(data_dir() / 'machine.lock')
 
 
-def launch_gate(sources, docker, *, replacing=None):
+def launch_gate(sources, engine, *, replacing=None):
     """Hold this until the new container is running (shown by `podman ps`), then close it. It refuses to mount
     anything when a running Jail container can write a folder on its way there, or, for a writable mount, when
     the new container could write a folder on the way to a running container's writable mount.
@@ -388,7 +385,7 @@ def launch_gate(sources, docker, *, replacing=None):
         sources = [(what, Path(p), writable) for what, p, writable in sources]
         validate_state_root()
         refuse_legacy_roots()
-        running = running_containers(docker)
+        running = running_containers(engine)
         refuse_legacy_containers(running)
         for name, folder in writable_binds(info for info in running if container_name(info) != replacing):
             folder = Path(folder)

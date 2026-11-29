@@ -57,9 +57,8 @@ def runtime():
         return OK, f'rootless, at {found}'
 
     def user_ids():
-        info = json.loads(launcher.docker('info', '--format', 'json').stdout)
-        host = info.get('host') if isinstance(info, dict) else None
-        return id_mappings(host.get('idMappings') if isinstance(host, dict) else None)
+        ok, detail = launcher.backend().check_id_mappings()
+        return (OK if ok else FAIL), detail
 
     def machine():
         if platform.system() != 'Darwin':
@@ -101,7 +100,7 @@ def runtime():
 
     def image():
         tag = image_for('env', launcher.ROOT)
-        if launcher.docker('image', 'exists', tag, check=False).returncode:
+        if not launcher.backend().image_exists(tag):
             return FAIL, f'{tag[:19]} is missing; run jail setup'
         problems = validate.image(tag, 'env', launcher.ROOT)
         return (FAIL, problems[0]) if problems else (OK, f'{tag[:19]}, starts and passes its checks')
@@ -153,13 +152,15 @@ def state_roots():
         state_root,
         validate_state_root,
     )
+    from engine import default_engine
     from podman import connection_args, docker
 
     validate_state_root()
+    backend = default_engine(runner=docker)
     roots = legacy_roots()
     rows = []
     try:
-        infos = running_containers(docker, allow_offline=True)
+        infos = running_containers(backend, allow_offline=True)
         containers = list(legacy_containers(infos))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         infos, containers = [], []
@@ -172,7 +173,7 @@ def state_roots():
         match = re.fullmatch(r'jail-env-([0-9a-f]{16})-relay', name)
         if match and name not in legacy_names:
             try:
-                policy.verify_mounted(state_root() / match[1] / 'relay', name, docker)
+                policy.verify_mounted(state_root() / match[1] / 'relay', name, backend)
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 rows.append(str(exc))
     if roots:

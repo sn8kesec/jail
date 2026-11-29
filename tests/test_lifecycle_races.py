@@ -967,7 +967,7 @@ def test_connecting_starts_the_podman_machine_in_its_own_session(jail, monkeypat
     script, out = session_probe(tmp_path)
     monkeypatch.setattr(env.hosttools, 'find', lambda name: str(script))
     monkeypatch.setattr(env.platform, 'system', lambda: 'Darwin')
-    monkeypatch.setattr(env, 'local_machine_state', lambda run: ('stopped', 'podman-machine-default'))
+    monkeypatch.setattr(env.podman, 'local_machine_state', lambda run: ('stopped', 'podman-machine-default'))
     monkeypatch.setattr(env, 'harden_podman_machine_subids', lambda machine=None: True)
     calls = []
 
@@ -1144,7 +1144,7 @@ def test_ensure_engine_serializes_concurrent_vm_starts_with_machine_lock(jail, m
         running['up'] = True
 
     monkeypatch.setattr(env, 'engine', engine)
-    monkeypatch.setattr(env, 'local_machine_state', lambda run: ('running', 'podman-machine-default') if running['up'] else ('stopped', 'podman-machine-default'))
+    monkeypatch.setattr(env.podman, 'local_machine_state', lambda run: ('running', 'podman-machine-default') if running['up'] else ('stopped', 'podman-machine-default'))
     monkeypatch.setattr(env, 'podman_start', start)
     monkeypatch.setattr(env, 'harden_podman_machine_subids', lambda machine=None: hardened.append(machine) or True)
 
@@ -1238,8 +1238,8 @@ def test_ensure_engine_waits_for_a_starting_vm_instead_of_failing_or_restarting(
 
     monkeypatch.setattr(env, 'engine', engine)
     # State stays 'starting' even after Podman info responds — wait returning True must still succeed.
-    monkeypatch.setattr(env, 'local_machine_state', lambda run: ('starting', 'podman-machine-default'))
-    monkeypatch.setattr(env, 'wait_for_starting_machine', wait)
+    monkeypatch.setattr(env.podman, 'local_machine_state', lambda run: ('starting', 'podman-machine-default'))
+    monkeypatch.setattr(env.podman, 'wait_for_starting_machine', wait)
     monkeypatch.setattr(env, 'podman_start', lambda *a, **k: pytest.fail('must not start an already-starting VM'))
     monkeypatch.setattr(env, 'harden_podman_machine_subids', lambda machine=None: hardened.append(machine) or True)
     env.ensure_engine()

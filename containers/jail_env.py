@@ -58,14 +58,14 @@ from paths import (
     same_folder,
     workspace,
 )
+import engine as engine_mod
+import podman
 from podman import (
     broker_engine,
     docker,
     engine_operation,
     harden_podman_machine_subids,
     local_engine_offline,
-    local_machine_state,
-    wait_for_starting_machine,
 )
 from profiles import (
     BLANKET,
@@ -138,8 +138,26 @@ def quote(value):
     return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
+def backend():
+    """Active container engine bound to this module's runner (preserving test monkeypatches)."""
+    return engine_mod.default_engine(runner=docker)
+
+
+def engine_identity():
+    if broker_engine is not podman.broker_engine:
+        return broker_engine(docker)
+    ident = backend().identity()
+    return ident.identity, ident.connection
+
+
+def engine_offline():
+    if local_engine_offline is not podman.local_engine_offline:
+        return local_engine_offline(docker)
+    return backend().is_local_offline()
+
+
 def inspect(name):
-    result = docker('inspect', name, check=False)
+    result = backend().run('inspect', name, check=False)
     return json.loads(result.stdout)[0] if result.returncode == 0 else None
 
 
@@ -455,8 +473,8 @@ def set_remote(state, project, tools):
 def start_remote(project, tools):
     failed = set()
     for tool in tools:
-        result = docker(
-            'exec', '-w', opened_at(project), names(project)[1], *ENTER, 'sh', '-c', REMOTE_COMMANDS[tool], check=False
+        result = backend().exec(
+            names(project)[1], *ENTER, 'sh', '-c', REMOTE_COMMANDS[tool], workdir=opened_at(project), check=False
         )
         if result.returncode:
             failed.add(tool)
@@ -477,7 +495,7 @@ def stop_remote(container, tools):
     errors = []
     for tool in tools:
         with teardown_step(errors, f'Could not confirm {NAMES[tool]} Remote Control stopped'):
-            result = docker('exec', container, *REMOTE_STOP[tool], check=False, timeout=75)
+            result = backend().exec(container, *REMOTE_STOP[tool], check=False, timeout=75)
             if result.returncode:
                 raise ValueError((result.stderr or result.stdout or 'stop failed').strip()[-500:])
             if tool == 'codex':
@@ -508,7 +526,7 @@ def remote_off(project, state, tools, profile=None, *, confirm_original_engine=F
         mounted, pending = home_records(state, tag)
         records = broker_records(mounted, pending)
         check_broker_engine(project, name, records, confirm_original_engine=confirm_original_engine)
-        running = running_containers(docker, name=name, allow_offline=not records)
+        running = running_containers(backend(), name=name, allow_offline=not records)
         live = next(iter(running), {})
         if live:
             container = live.get('Id')
@@ -581,7 +599,7 @@ def remote_control(
     if 'codex' in tools and 'codex' not in failed and sys.stdin.isatty():
         # Outside the lock: pairing waits for you, and a desktop connection must not wait with it.
         say('Codex Remote Control is running. Pair the ChatGPT app with this code (short-lived; do not share it):')
-        docker(*exec_command(project, 'codex', ['remote-control', 'pair']), capture=False, check=False)
+        backend().run(*exec_command(project, 'codex', ['remote-control', 'pair']), capture=False, check=False)
     return int(bool(failed))
 
 
@@ -654,7 +672,7 @@ def start_github_broker(project, base, network, sidecar, app='default', *, egres
     say('starting the GitHub token broker')
     broker = names(project)[1] + '-github'
     # Runs as you so it can read the 0600 key; it reaches api.github.com directly, not through the relay.
-    docker(
+    backend().run(
         'run',
         '-d',
         '--name',
@@ -673,7 +691,7 @@ def start_github_broker(project, base, network, sidecar, app='default', *, egres
         '--client',
         client,
     )
-    docker('network', 'connect', network, broker)
+    backend().connect_network(network, broker)
     return inspect(broker)['NetworkSettings']['Networks'][network]['IPAddress']
 
 
@@ -705,7 +723,7 @@ def broker_records(mounted, pending):
 def check_broker_engine(project, name, records, *, legacy_staged=False, confirm_original_engine=False):
     if not (records or legacy_staged):
         return
-    actual_engine, _ = broker_engine(docker)
+    actual_engine, _ = engine_identity()
     mismatched = [item for item in records if item.get('engine') != actual_engine]
     if mismatched:
         info = inspect(name)
@@ -737,20 +755,20 @@ def stop(project, state, report=True, *, confirm_original_engine=False):
     for item in containers:
         with teardown_step(errors, f'Could not remove {item}'):
             if inspect(item):
-                docker('rm', '-f', item)
+                backend().remove_container(item, force=True, check=True)
     offline = False
     for item in (network, egress_network(name)):
         with teardown_step(errors, f'Could not remove network {item}'):
-            result = docker('network', 'rm', item, check=False)
-            if result.returncode and docker('network', 'exists', item, check=False).returncode != 1:
-                if not has_broker and local_engine_offline(docker):
+            result = backend().run('network', 'rm', item, check=False)
+            if result.returncode and backend().run('network', 'exists', item, check=False).returncode != 1:
+                if not has_broker and engine_offline():
                     offline = True
                     break
                 raise ValueError((result.stderr or 'network removal failed').strip())
     confirmed = set(containers) if offline else set()
     for item in () if offline else containers:
         with teardown_step(errors, f'Could not confirm {item} stopped'):
-            if running_containers(docker, name=item):
+            if running_containers(backend(), name=item):
                 raise ValueError('container is still running')
             confirmed.add(item)
     if name in confirmed and broker in confirmed and (has_broker or pending):
@@ -822,8 +840,8 @@ def forget_retired_broker_engine(project, state):
     with project_lock(project), launch_lock():
         if binding_for(project):
             raise ValueError('Turn the project binding off before retiring its Podman engine')
-        if running_containers(docker, name=name, allow_offline=True) or running_containers(
-            docker, name=name + '-github', allow_offline=True
+        if running_containers(backend(), name=name, allow_offline=True) or running_containers(
+            backend(), name=name + '-github', allow_offline=True
         ):
             raise ValueError('A project container or broker is still running on this engine; stop it first')
         base = state / tag
@@ -847,17 +865,21 @@ def require_current_broker_controller():
 
 def prepare_accounts(base):
     for source, dest in (('/etc/passwd', 'passwd'), ('/etc/group', 'group')):
-        text = docker(
-            'run',
-            '--rm',
-            '--network=none',
-            '--read-only',
-            '--cap-drop=ALL',
-            '--security-opt=no-new-privileges',
-            '--entrypoint=cat',
-            controller_image(),
-            source,
-        ).stdout
+        text = (
+            backend()
+            .run(
+                'run',
+                '--rm',
+                '--network=none',
+                '--read-only',
+                '--cap-drop=ALL',
+                '--security-opt=no-new-privileges',
+                '--entrypoint=cat',
+                controller_image(),
+                source,
+            )
+            .stdout
+        )
         rows = [r for r in text.splitlines() if not r.startswith('agent:')]
         rows.append(
             f'agent:x:{os.getuid()}:{os.getgid()}::/home/agent:/bin/bash'
@@ -972,7 +994,7 @@ def start(
     if previous_sources is not None:
         previous.update(previous_sources)
     replacing = names(project)[1] if replace else None
-    with project_lock(project), launch_gate(sources, docker, replacing=replacing) as gate:
+    with project_lock(project), launch_gate(sources, backend(), replacing=replacing) as gate:
         start_locked(
             project, state, allow_hosts, workspace_id, profile, replace, quiet, files, sources, gate, previous=previous
         )
@@ -1012,7 +1034,7 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
     active_brokers = [
         r for r in previous_records if r and r.get('binding') and (r.get('container') or 'previous_container' in r)
     ]
-    selected_engine, selected_connection = broker_engine(docker) if github or active_brokers else (None, None)
+    selected_engine, selected_connection = engine_identity() if github or active_brokers else (None, None)
     if selected_engine:
         engine()
     if active_brokers:
@@ -1070,13 +1092,13 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
             say(f'{name} is already running for {project}')
         return
     image = controller_image()
-    if docker('image', 'inspect', image, check=False).returncode:
+    if backend().run('image', 'inspect', image, check=False).returncode:
         raise ValueError(f'Image {image} is missing; run: jail setup')
     existing = info or inspect(bridge) or inspect(relay) or inspect(name + '-github')
     if existing:
         recheck_mount_sources(sources, previous=previous)
         stop(project, state, report=False)
-    if (replace or existing) and running_containers(docker, name=name):
+    if (replace or existing) and running_containers(backend(), name=name):
         raise ValueError(f'{name} is still running after the stop check; nothing was started')
     if existing:
         say(f'stopped the previous environment for {project}')
@@ -1135,16 +1157,14 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         # No network DNS: Podman would list the internal network's resolver first in the relay's
         # resolv.conf, and it answers only container names, so every public lookup failed.
         # The environment finds the relay through --add-host instead and gets no DNS of its own.
-        docker('network', 'create', '--internal', '--disable-dns', '--label', LABEL, network)
+        backend().create_network(network, internal=True, disable_dns=True, labels={LABEL: ''})
         # The agent's address on it, fixed before anything starts, so the relay and the broker can serve it alone.
-        from podman import pinned_client
-
-        client = pinned_client(docker('network', 'inspect', network).stdout)
+        client = backend().network_client_ip(network)
         egress = egress_network(name)
-        docker('network', 'create', '--disable-dns', '--label', LABEL, egress)
+        backend().create_network(egress, disable_dns=True, labels={LABEL: ''})
         common = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--label', LABEL]
         sidecar = [*common, '--pids-limit=256']
-        docker(
+        backend().run(
             'run',
             '-d',
             '--name',
@@ -1160,7 +1180,7 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
             '--client',
             client,
         )
-        docker('network', 'connect', network, relay)
+        backend().connect_network(network, relay)
         proxy = inspect(relay)['NetworkSettings']['Networks'][network]['IPAddress']
         broker = start_github_broker(project, base, network, sidecar, app, egress=egress, client=client, binding=github)
         say("starting the container and checking Codex's sandbox")
@@ -1208,12 +1228,12 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         # The relay and broker may take time to start. Scan again at the project mount, while cleanup can undo
         # whatever this launch already created.
         recheck_mount_sources(sources, previous=previous)
-        docker(*agent_args)
+        backend().run(*agent_args)
         agent = inspect(name)
         if not agent or not agent['State']['Running']:
             raise ValueError('The container stopped during startup')
         address = agent['NetworkSettings']['Networks'][network]['IPAddress']
-        docker(
+        backend().run(
             'run',
             '-d',
             '--name',
@@ -1232,7 +1252,7 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
             '--port',
             '2222',
         )
-        docker('network', 'connect', network, bridge)
+        backend().connect_network(network, bridge)
         gate.close()  # Podman can see the new mounts before any readiness probes run.
         deadline = time.monotonic() + 35
         while time.monotonic() < deadline:
@@ -1240,7 +1260,7 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
             if not info or not info['State']['Running']:
                 raise ValueError('The container stopped during startup')
             # sshd starts only after Codex's sandbox preflight passes (containers/codex_session.py).
-            if docker('exec', name, 'pgrep', '-x', 'sshd', check=False).returncode == 0:
+            if backend().exec(name, 'pgrep', '-x', 'sshd', check=False).returncode == 0:
                 break
             time.sleep(0.2)
         else:
@@ -1297,12 +1317,12 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         logs = None
         with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
             if inspect(name):
-                logs = docker('logs', '--tail', '40', name, check=False)
+                logs = backend().logs(name, tail=40)
         try:
             stop(project, state, report=False)
         except (OSError, ValueError, subprocess.SubprocessError) as cleanup:
             say(f'Could not finish failed startup cleanup for {name}: {cleanup}')
-        output = (logs.stdout + logs.stderr).strip() if logs else ''
+        output = (logs[0] + logs[1]).strip() if logs else ''
         if output and isinstance(exc, Exception):
             raise ValueError(f'{exc}. Container output:\n{output[-3000:]}') from exc
         raise
@@ -1312,8 +1332,8 @@ def up_to_date(info):
     """A running environment matches this jail-env code and the current image build."""
     if (info['Config'].get('Labels') or {}).get(VERSION_LABEL) != VERSION:
         return False
-    image = docker('image', 'inspect', '--format', '{{.Id}}', controller_image(), check=False).stdout.strip()
-    return not image or info.get('Image', '').removeprefix('sha256:') == image.removeprefix('sha256:')
+    image = backend().image_id(controller_image()) or ''
+    return not image or info.get('Image', '').removeprefix('sha256:') == image
 
 
 def saved(project, state):
@@ -1420,13 +1440,14 @@ def ensure_engine():
             engine()
             return
         except (subprocess.SubprocessError, OSError):
-            state = local_machine_state(docker)
+            active = backend()
+            state = active.machine_state()
             if state and state[0] == 'starting':
-                if wait_for_starting_machine(docker, engine_basic):
+                if active.wait_for_starting_machine(engine_basic):
                     harden_podman_machine_subids(state[1])
                     engine()
                     return
-                state = local_machine_state(docker)
+                state = active.machine_state()
                 if state and state[0] == 'starting':
                     raise ValueError(
                         f'Podman machine {state[1]} is still starting; wait a moment or run: '
@@ -1649,7 +1670,7 @@ def ensure(
             or (pending and pending.get('binding'))
         ):
             ensure_engine()
-            identity, _ = broker_engine(docker)
+            identity, _ = engine_identity()
             engine()
         else:
             identity = None
@@ -1681,14 +1702,14 @@ def ensure(
         if check and project_identity is None:
             workspace(project)
         image = controller_image()
-        if docker('image', 'inspect', image, check=False).returncode:
+        if backend().run('image', 'inspect', image, check=False).returncode:
             if image != BUILD_TAG:
                 raise ValueError(f'the image installed with this Jail ({image[:19]}) is gone; run: jail setup')
             with launch_lock():
                 refuse_legacy_roots()
-                refuse_legacy_containers(running_containers(docker))
+                refuse_legacy_containers(running_containers(backend()))
             say(f'building {image} (first time only)')
-            docker(
+            backend().run(
                 'build', '--target', 'env', '-f', ROOT / 'containers/Containerfile', '-t', image, ROOT, capture=False
             )
         if info and info['State']['Running'] and not restart:
@@ -1756,7 +1777,7 @@ def login(project, state, allow_hosts=None, workspace_id=None, profile=None, res
 def active_sessions(name):
     """How many processes run in the container besides its own sshd (process 1): terminals, desktop app
     connections, Remote Control. Unknown counts as busy, so work is never lost on a guess."""
-    result = docker('top', name, 'pid', 'comm', check=False)
+    result = backend().top(name, 'pid', 'comm')
     lines = [line.split() for line in (result.stdout or '').splitlines() if line.strip()]
     # Only a well-formed listing whose process 1 is sshd can say "idle"; anything else counts as busy.
     if result.returncode or not lines or [w.upper() for w in lines[0][:2]] != ['PID', 'COMMAND']:
@@ -2021,9 +2042,11 @@ def run(
                 file=sys.stderr,
                 flush=True,
             )
-        return docker(
-            *exec_command(project, tool, arguments, container=container), capture=False, check=False
-        ).returncode
+        return (
+            backend()
+            .run(*exec_command(project, tool, arguments, container=container), capture=False, check=False)
+            .returncode
+        )
     print(guidance(project, state), file=sys.stderr)
     return 0
 
@@ -2082,7 +2105,7 @@ def main(argv=None):
         return refresh_entries(state)
     if args.command == 'build':
         engine()
-        docker(
+        backend().run(
             'build', '--target', 'env', '-f', ROOT / 'containers/Containerfile', '-t', BUILD_TAG, ROOT, capture=False
         )
         return 0

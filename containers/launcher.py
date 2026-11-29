@@ -30,6 +30,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 import cli  # noqa: E402
 import config  # noqa: E402
+from engine import default_engine  # noqa: E402
 import hosttools  # noqa: E402
 import validate  # noqa: E402
 from install import (  # noqa: E402
@@ -98,12 +99,8 @@ from paths import (  # noqa: E402
     workspace,
 )
 from podman import (  # noqa: E402
-    check_engine_info,
     docker,
     harden_podman_machine_subids,
-    local_machine_state,
-    pinned_client,
-    wait_for_starting_machine,
 )
 
 # Codex's bubblewrap sandbox mounts its own /dev/pts, which SELinux denies to ordinary
@@ -113,20 +110,17 @@ CODEX_LABEL = 'label=type:container_engine_t'
 TOOLS = ('claude', 'codex', 'shell', 'exec')
 
 
-def _engine_info():
-    raw = docker('info', '--format', 'json').stdout
-    try:
-        return json.loads(raw)
-    except ValueError:
-        return None
+def backend():
+    """Active container engine bound to this module's docker() helper."""
+    return default_engine(runner=docker)
 
 
 def engine_basic():
-    check_engine_info(_engine_info(), check_ids=False)
+    backend().check_ready(check_ids=False)
 
 
 def engine():
-    check_engine_info(_engine_info(), check_ids=True)
+    backend().check_ready(check_ids=True)
 
 
 def ensure_launch_engine():
@@ -141,13 +135,14 @@ def ensure_launch_engine():
             engine()
             return
         except (subprocess.SubprocessError, OSError):
-            state = local_machine_state(docker)
+            active = backend()
+            state = active.machine_state()
             if state and state[0] == 'starting':
-                if wait_for_starting_machine(docker, engine_basic):
+                if active.wait_for_starting_machine(engine_basic):
                     harden_podman_machine_subids(state[1])
                     engine()
                     return
-                state = local_machine_state(docker)
+                state = active.machine_state()
                 if state and state[0] == 'starting':
                     raise ValueError(
                         f'Podman machine {state[1]} is still starting; wait a moment or run: '
@@ -196,8 +191,8 @@ def resources():
 
 def vm():
     """CPUs and memory (bytes) of the Podman VM, or of the host on native Linux."""
-    host = json.loads(docker('info', '--format', 'json').stdout)['host']
-    return int(host['cpus']), int(host['memTotal'])
+    res = backend().resources()
+    return res.cpus, res.mem_total
 
 
 def limits():
@@ -432,10 +427,10 @@ def start_relay(session, project, profile=None):
     label = f'jail.session={session}'
     net = session + '-net'
     relay = session + '-relay'
-    docker('network', 'create', '--internal', '--disable-dns', '--label', label, net)
-    client = pinned_client(docker('network', 'inspect', net).stdout)
-    docker('network', 'create', '--disable-dns', '--label', label, session + '-out')
-    docker(
+    backend().create_network(net, internal=True, disable_dns=True, labels={'jail.session': session})
+    client = backend().network_client_ip(net)
+    backend().create_network(session + '-out', disable_dns=True, labels={'jail.session': session})
+    backend().run(
         'run',
         '-d',
         '--name',
@@ -457,8 +452,8 @@ def start_relay(session, project, profile=None):
         '--client',
         client,
     )
-    docker('network', 'connect', net, relay)
-    info = json.loads(docker('inspect', relay).stdout)[0]
+    backend().connect_network(net, relay)
+    info = json.loads(backend().run('inspect', relay).stdout)[0]
     return info['NetworkSettings']['Networks'][net]['IPAddress'], client
 
 
@@ -533,9 +528,9 @@ def github_command(args):
 def stop_relay(session):
     # Only what this session created: its relay container, network and policy file, each attempted on its own.
     for step in (
-        lambda: docker('rm', '-f', session + '-relay', check=False),
-        lambda: docker('network', 'rm', session + '-net', check=False),
-        lambda: docker('network', 'rm', session + '-out', check=False),
+        lambda: backend().remove_container(session + '-relay', force=True, check=False),
+        lambda: backend().remove_network(session + '-net', check=False),
+        lambda: backend().remove_network(session + '-out', check=False),
         lambda: shutil.rmtree(data_dir() / 'sessions' / session, ignore_errors=True),
     ):
         try:
@@ -546,7 +541,7 @@ def stop_relay(session):
 
 def running():
     """Running temporary Jail containers, newest first."""
-    rows = json.loads(docker('ps', '--filter', 'label=jail.project', '--format', 'json').stdout or '[]')
+    rows = json.loads(backend().run('ps', '--filter', 'label=jail.project', '--format', 'json').stdout or '[]')
     found = [
         {
             'id': r['Id'],
@@ -569,10 +564,10 @@ def profile_env(profile):
 
 def project_containers():
     """Running shared project containers (jail claude/codex/shell); only the main one carries the version label."""
-    rows = json.loads(docker('ps', '--filter', 'label=io.jail.env-version', '--format', 'json').stdout or '[]')
+    rows = json.loads(backend().run('ps', '--filter', 'label=io.jail.env-version', '--format', 'json').stdout or '[]')
     found = []
     for r in rows:
-        info = json.loads(docker('inspect', r['Id']).stdout or '[{}]')[0]
+        info = json.loads(backend().run('inspect', r['Id']).stdout or '[{}]')[0]
         env = dict(e.split('=', 1) for e in (info.get('Config') or {}).get('Env') or [] if '=' in e)
         found.append(
             {
@@ -598,19 +593,21 @@ def ps():
 
 def build_image(image, target='env', root=None):
     root = root or ROOT
-    return docker(
-        'build', '--target', target, '-f', root / 'containers/Containerfile', '-t', image, root, capture=False
-    ).returncode
+    return (
+        backend()
+        .run('build', '--target', target, '-f', root / 'containers/Containerfile', '-t', image, root, capture=False)
+        .returncode
+    )
 
 
 def ensure_image(image):
-    if docker('image', 'exists', image, check=False).returncode == 0:
+    if backend().image_exists(image):
         return
     if image != IMAGES['env']:
         raise ValueError(f'Image {image} not found; run jail setup')
     with launch_lock():
         refuse_legacy_roots()
-        refuse_legacy_containers(running_containers(docker))
+        refuse_legacy_containers(running_containers(backend()))
     print('jail: building the Jail image (first run only)', file=sys.stderr)
     if build_image(image):
         raise ValueError('Image build failed; rerun jail setup to see the full output')
@@ -703,11 +700,11 @@ def podman_machine():
                 check=True,
             )
         else:
-            state = local_machine_state(docker)
+            state = backend().machine_state()
             if state and state[0] == 'starting':
-                if wait_for_starting_machine(docker, engine_basic):
+                if backend().wait_for_starting_machine(engine_basic):
                     return
-                state = local_machine_state(docker)
+                state = backend().machine_state()
                 if state and state[0] == 'starting':
                     raise ValueError(
                         f'Podman machine {state[1]} is still starting; wait a moment or run: '
@@ -771,12 +768,12 @@ def setup(args):
             problems = validate.candidate(root, attempt)
             if problems:
                 raise ValueError('the new version failed its checks:\n  ' + '\n  '.join(problems))
-            env_id = docker('image', 'inspect', '--format', '{{.Id}}', attempt['env']).stdout.strip()
+            env_id = backend().run('image', 'inspect', '--format', '{{.Id}}', attempt['env']).stdout.strip()
             ids = {'env': env_id}
             tags = snapshot_tags(name, ids)
             add_made_tags(tags.values())
             for kind, tag in tags.items():
-                docker('tag', ids[kind], tag)
+                backend().tag_image(ids[kind], tag)
             if created:
                 root = promote_snapshot(name, root)
             # Where it came from, recorded with the snapshot before it can become current.
@@ -824,7 +821,7 @@ def refresh_entries():
 
 def untag(tag):
     """Remove exactly one name. (`podman untag IMAGE` with no name would remove every name the image has.)"""
-    return docker('untag', tag, tag, check=False).returncode == 0
+    return backend().untag_image(tag)
 
 
 def tidy(what, step):
@@ -837,7 +834,7 @@ def tidy(what, step):
 
 def image_id(name):
     """The ID of the image a name points to; '' when there is none."""
-    return docker('image', 'inspect', '--format', '{{.Id}}', name, check=False).stdout.strip().removeprefix('sha256:')
+    return backend().image_id(name) or ''
 
 
 def report_legacy(tags):
@@ -872,9 +869,9 @@ def keep_installed_images():
         except (OSError, ValueError):
             continue
         for kind, tag in snapshot_tags(folder.name, ids).items():
-            if not image_id(tag) and docker('image', 'exists', ids[kind], check=False).returncode == 0:
+            if not image_id(tag) and backend().run('image', 'exists', ids[kind], check=False).returncode == 0:
                 add_made_tags([tag])
-                docker('tag', ids[kind], tag)
+                backend().tag_image(ids[kind], tag)
 
 
 def remove_unneeded_tags():
@@ -884,7 +881,7 @@ def remove_unneeded_tags():
             found = image_id(tag)
             moved = found and not is_attempt(tag) and found[:12] != tag.rpartition('-')[2]
             # A tag moved to another image isn't Jail's to remove. 1: no such tag.
-            if moved or untag(tag) or docker('image', 'exists', tag, check=False).returncode == 1:
+            if moved or untag(tag) or backend().run('image', 'exists', tag, check=False).returncode == 1:
                 gone.add(tag)
     finally:
         set_made_tags(set(made_tags().get(engine_key(), ())) - gone)
@@ -896,8 +893,8 @@ def add_live_tags(ids):
     """Create jail:env when it doesn't exist yet (a first install). An existing one is left pointing where it
     is: Jail releases from before image records run whatever it names, so it's moved only by a rollback to
     such a release. The installed runtime itself uses recorded IDs. (jail:local is no longer built.)"""
-    if docker('image', 'exists', IMAGES['env'], check=False).returncode:
-        docker('tag', ids['env'], IMAGES['env'])
+    if not backend().image_exists(IMAGES['env']):
+        backend().tag_image(ids['env'], IMAGES['env'])
 
 
 def update(args):
@@ -999,21 +996,21 @@ def rollback(args=None):
         ids = recorded_images(name)
         if not ids:
             raise ValueError(f'{name} has no record of its images, so it can\'t be restored; nothing was changed')
-        missing = [k for k, i in ids.items() if docker('image', 'exists', i, check=False).returncode]
+        missing = [k for k, i in ids.items() if not backend().image_exists(i)]
         if missing:
             raise ValueError(f'the images of {name} are gone ({", ".join(missing)}); nothing was changed')
         # First, so a version that reads the tag starts on its own image; the current one ignores the tag.
         moved = {}
         try:
             for kind, image_id in ids.items():
-                moved[kind] = docker(
-                    'image', 'inspect', '--format', '{{.Id}}', IMAGES[kind], check=False
-                ).stdout.strip()
-                docker('tag', image_id, IMAGES[kind])
+                moved[kind] = (
+                    backend().run('image', 'inspect', '--format', '{{.Id}}', IMAGES[kind], check=False).stdout.strip()
+                )
+                backend().tag_image(image_id, IMAGES[kind])
         except BaseException:
             for kind, image_id in moved.items():  # put each back, or remove one that didn't exist before
                 if image_id:
-                    docker('tag', image_id, IMAGES[kind], check=False)
+                    backend().tag_image(image_id, IMAGES[kind], check=False)
                 else:
                     untag(IMAGES[kind])
             raise
@@ -1361,7 +1358,7 @@ def main():
         publishing.enter_context(jail_env.project_lock(project))
     # Keep the gate until the container runs or the launch ends, so neither run can swap a mount source.
     try:
-        gate = launch_gate(sources, docker)
+        gate = launch_gate(sources, backend())
     except BaseException:
         publishing.close()
         raise
@@ -1380,11 +1377,8 @@ def main():
     try:  # everything this run creates is inside, so any failure still removes it
         recheck_mount_sources(sources, previous=source_state)
         if args.volume:
-            status = docker('volume', 'exists', args.volume, check=False)
-            if status.returncode == 1:
+            if not backend().volume_exists(args.volume):
                 raise ValueError(f'no volume named {args.volume}; list them with: podman volume ls --filter name=jail-')
-            if status.returncode:
-                status.check_returncode()
         if network == 'relay':
             relay_attempted = True
             proxy, client = start_relay(session, project, profile)
@@ -1394,32 +1388,27 @@ def main():
             name = value['name']
             if kind == 'home' and args.volume:
                 continue
-            if kind != 'home' or not args.fresh_home:
-                status = docker('volume', 'exists', name, check=False)
-                if status.returncode == 0:
-                    continue
-                if status.returncode != 1:
-                    status.check_returncode()
+            if (kind != 'home' or not args.fresh_home) and backend().volume_exists(name):
+                continue
             # Label volumes so cleanup can identify their owners. Older volumes may have no label.
             labels = {'jail.volume': kind, 'jail.tool': args.tool, 'jail.profile': profile}
             if kind == 'scratch':
                 labels['jail.project'] = str(project)
-            docker(
-                'volume',
-                'create',
-                *[w for k, v in labels.items() for w in ('--label', f'{k}={v}')],
-                name,
-            )
+            backend().create_volume(name, labels=labels)
             created_volumes.append(name)
-        connection = os.environ.get('JAIL_PODMAN_CONNECTION')
-        prefix = [hosttools.find('podman')] + (['--connection', connection] if connection else [])
+        prefix = backend().command_prefix()
         command = [*prefix, *run_args(doc, session, inside)]
         recheck_mount_sources(sources, previous=source_state)
         child = subprocess.Popen(command)
         while True:
-            if not gate.closed and docker('ps', '-q', '--filter', f'name=^{session}$', check=False).stdout.strip():
-                gate.close()  # running now, so later launches see its mounts
-                publishing.close()  # and its relay is in place, so a deny no longer waits for this run
+            if not gate.closed:
+                try:
+                    visible = bool(backend().list_containers(filters=(f'name=^{session}$',)))
+                except ValueError:
+                    visible = False  # transient probe error; retry on the next poll instead of aborting the live child
+                if visible:
+                    gate.close()  # running now, so later launches see its mounts
+                    publishing.close()  # and its relay is in place, so a deny no longer waits for this run
             try:
                 code = child.wait(timeout=0.2)
                 break
@@ -1436,7 +1425,7 @@ def main():
             signal.signal(s, handler)
         # Only this run's pieces, each attempted on its own: its container (--rm already removes it on a
         # normal exit), relay, network and policy, and a throwaway home.
-        cleanup = [lambda: docker('rm', '-f', '-t', '5', session, check=False)]
+        cleanup = [lambda: backend().remove_container(session, force=True, timeout=5, check=False)]
         if relay_attempted:
 
             def remove_relay():
@@ -1448,9 +1437,9 @@ def main():
             cleanup.append(remove_relay)
         if child is None:
             # Exclusive creation records ownership. Keep the gate through non-forced removal.
-            cleanup.extend(lambda name=name: docker('volume', 'rm', name) for name in created_volumes)
+            cleanup.extend(lambda name=name: backend().remove_volume(name) for name in created_volumes)
         elif args.fresh_home and home['name'] in created_volumes:
-            cleanup.append(lambda: docker('volume', 'rm', '-f', home['name'], check=False))
+            cleanup.append(lambda: backend().remove_volume(home['name'], force=True, check=False))
         for step in cleanup:
             try:
                 step()

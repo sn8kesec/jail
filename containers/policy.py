@@ -183,7 +183,7 @@ def read_compiled(directory):
     return data
 
 
-def verify_mounted(directory, relay, run):
+def verify_mounted(directory, relay, engine):
     """Confirm the live relay can see the compiled policy at the managed path."""
     path = Path(directory) / POLICY_NAME
     probe = (
@@ -199,7 +199,7 @@ def verify_mounted(directory, relay, run):
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        out = run('exec', relay, '/opt/venv/bin/python', '-I', '-c', probe, check=False, timeout=remaining)
+        out = engine.exec(relay, '/opt/venv/bin/python', '-I', '-c', probe, timeout=remaining)
         if out.returncode == 0 and out.stdout.strip() == expected:
             return
         remaining = deadline - time.monotonic()
