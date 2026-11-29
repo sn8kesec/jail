@@ -26,6 +26,7 @@ Start with setup and profiles if this is your first time running Jail.
 | [GitHub](GitHub.md) | Ordinary `gh` login, the built-in Git workflow kit, and the optional GitHub App broker for repository-scoped tokens |
 | [Remote Control](Remote-Control.md) | Running Claude Code and Codex Remote Control sessions from a browser or mobile/desktop app |
 | [Security model](Security.md) | Filesystem, account, network, and sandbox boundaries, plus operational risks that remain in scope |
+| [Roadmap](Roadmap.md) | Planned work after the initial public release, in rough order |
 
 ## Planning your profiles first
 
