@@ -30,7 +30,7 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 import cli  # noqa: E402
 import config  # noqa: E402
-from engine import default_engine  # noqa: E402
+from engine import EngineCommandError, default_engine  # noqa: E402
 import hosttools  # noqa: E402
 import validate  # noqa: E402
 from install import (  # noqa: E402
@@ -1404,7 +1404,7 @@ def main():
             if not gate.closed:
                 try:
                     visible = bool(backend().list_containers(filters=(f'name=^{session}$',)))
-                except ValueError:
+                except EngineCommandError:
                     visible = False  # transient probe error; retry on the next poll instead of aborting the live child
                 if visible:
                     gate.close()  # running now, so later launches see its mounts

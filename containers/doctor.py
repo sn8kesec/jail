@@ -20,7 +20,6 @@ import sys
 from pathlib import Path
 
 import hosttools
-from podman import check_id_mappings
 
 OK, FAIL, PENDING, NA = 'ok', 'fail', 'pending', 'n/a'
 
@@ -126,15 +125,6 @@ def runtime():
         check('relays', relays),
         check('desktop apps', desktop),
     ]
-
-
-def id_mappings(mappings):
-    """Rootless Podman needs a range of subordinate user and group IDs (/etc/subuid, /etc/subgid) to map an
-    image's other owners. With only your own ID mapped, every image layer with a file owned by anyone else
-    fails with "permission denied", which doesn't point here. A Podman machine cut off during boot can leave
-    both files empty."""
-    ok, detail = check_id_mappings(mappings)
-    return (OK if ok else FAIL), detail
 
 
 def state_roots():

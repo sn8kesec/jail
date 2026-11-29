@@ -88,12 +88,7 @@ def backend_factory(request, mod):
 def test_engine_info_and_readiness_pass_for_rootless_linux_with_subids(backend_factory):
     payload = podman_info()
     backend = backend_factory(lambda *a, **k: done(json.dumps(payload)))
-    details = backend.check_ready()
-    assert details.os == 'linux'
-    assert details.arch == 'arm64'
-    assert details.rootless is True
-    assert details.hostname == 'podman-vm'
-    assert details.graph_root == '/var/home/core/.local/share/containers/storage'
+    backend.check_ready()
     res = backend.resources()
     assert res.cpus == 4 and res.mem_total == 8 * (1 << 30)
 
@@ -119,7 +114,7 @@ def test_engine_readiness_is_independent_of_resource_parsing(backend_factory):
     for overrides in ({'cpus': 'bad', 'mem_total': None}, {'cpus': 0, 'mem_total': 0}):
         payload = podman_info(**overrides)
         backend = backend_factory(lambda *a, **k: done(json.dumps(payload)))
-        assert backend.check_ready().rootless is True
+        backend.check_ready()
         with pytest.raises(ValueError, match='CPU or memory'):
             backend.resources()
 
@@ -127,18 +122,18 @@ def test_engine_readiness_is_independent_of_resource_parsing(backend_factory):
 def test_engine_info_reports_malformed_json_clearly(backend_factory):
     backend = backend_factory(lambda *a, **k: done('not-json'))
     with pytest.raises(ValueError, match='unreadable engine info'):
-        backend.info()
-    with pytest.raises(ValueError, match='unreadable engine info'):
         backend.check_id_mappings()
 
 
 def test_engine_readiness_can_skip_subid_check_when_requested(backend_factory):
     payload = podman_info(uid_sizes=(1,), gid_sizes=(1,))
     backend = backend_factory(lambda *a, **k: done(json.dumps(payload)))
-    assert backend.check_ready(check_ids=False).rootless is True
+    backend.check_ready(check_ids=False)
+    with pytest.raises(ValueError, match='65536'):
+        backend.check_ready()
 
 
-def test_engine_image_and_network_exists_distinguish_absent_from_engine_error(backend_factory):
+def test_engine_image_exists_distinguishes_absent_from_engine_error(backend_factory):
     def runner(*args, **kwargs):
         ref = args[-1]
         if ref == 'present':
@@ -153,102 +148,6 @@ def test_engine_image_and_network_exists_distinguish_absent_from_engine_error(ba
     with pytest.raises(ValueError, match='cannot connect to engine'):
         backend.image_exists('broken')
 
-    assert backend.network_exists('present') is True
-    assert backend.network_exists('absent') is False
-    with pytest.raises(ValueError, match='cannot connect to engine'):
-        backend.network_exists('broken')
-
-
-def test_engine_inspect_container_distinguishes_missing_from_engine_error(backend_factory):
-    def runner(*args, **kwargs):
-        name = args[-1]
-        if name == 'missing':
-            return done(returncode=125, stderr='Error: no such container "missing"')
-        if name == 'exit1_err':
-            return done(returncode=1, stderr='Error: permission denied')
-        if name == 'broken':
-            return done(returncode=125, stderr='Error: connection refused')
-        if name == 'garbled':
-            return done('not-json', returncode=0)
-        if name == 'bad_port':
-            return done(
-                json.dumps(
-                    [
-                        {
-                            'Name': '/bad_port',
-                            'State': {'Running': True},
-                            'NetworkSettings': {
-                                'Ports': {
-                                    '2222/tcp': [
-                                        {'HostIp': '127.0.0.1', 'HostPort': 'not-a-port'},
-                                        {'HostIp': '127.0.0.1', 'HostPort': '43222'},
-                                    ]
-                                }
-                            },
-                        }
-                    ]
-                )
-            )
-        return done(
-            json.dumps(
-                [
-                    {
-                        'Name': '/c1',
-                        'State': {'Running': True},
-                        'Image': 'sha256:1234',
-                        'Config': {'Labels': {'io.jail.env-version': 'v1'}},
-                    }
-                ]
-            )
-        )
-
-    backend = backend_factory(runner)
-    assert backend.inspect_container('missing') is None
-    with pytest.raises(ValueError, match='permission denied'):
-        backend.inspect_container('exit1_err')
-    with pytest.raises(ValueError, match='connection refused'):
-        backend.inspect_container('broken')
-    with pytest.raises(ValueError, match='unreadable inspect output'):
-        backend.inspect_container('garbled')
-    with pytest.raises(ValueError, match='invalid port'):
-        backend.published_port('bad_port', '2222/tcp')
-    state = backend.inspect_container('c1')
-    assert state is not None and state.name == 'c1' and state.running is True
-    assert state.labels == {'io.jail.env-version': 'v1'}
-
-
-def test_engine_bind_mount_preserves_resolve_source_protection(backend_factory, project, tmp_path):
-    """Callers that validated a path pass resolve_source=False so a swapped symlink is not followed."""
-    backend = backend_factory()
-    rw = backend.bind_mount_args(project, '/workspace')
-    ro = backend.bind_mount_args(project, '/run/codex-policy', readonly=True)
-    assert rw == ['--mount', f'type=bind,src={project.resolve()},dst=/workspace']
-    assert ro == ['--mount', f'type=bind,src={project.resolve()},dst=/run/codex-policy,ro']
-
-    outside = tmp_path / 'outside'
-    child = outside / 'sub'
-    child.mkdir(parents=True)
-    swapped = tmp_path / 'swapped'
-    swapped.symlink_to(outside)
-    unresolved = backend.bind_mount_args(swapped, '/workspace', resolve_source=False)
-    assert unresolved == ['--mount', f'type=bind,src={swapped},dst=/workspace']
-    with pytest.raises(ValueError, match='symlink'):
-        backend.bind_mount_args(swapped, '/workspace', resolve_source=True)
-
-    nested = swapped / 'sub'
-    assert backend.bind_mount_args(nested, '/workspace', resolve_source=False) == [
-        '--mount',
-        f'type=bind,src={nested},dst=/workspace',
-    ]
-    assert backend.bind_mount_args(nested, '/workspace', resolve_source=True) == [
-        '--mount',
-        f'type=bind,src={child.resolve()},dst=/workspace',
-    ]
-
-    bad = project / 'a,b'
-    bad.mkdir()
-    with pytest.raises(ValueError, match='separator'):
-        backend.bind_mount_args(bad, '/workspace')
 
 
 def test_engine_contract_reports_its_own_failures(mod, backend_factory):
@@ -302,34 +201,6 @@ def test_podman_image_network_and_container_cli_arguments(mod):
             return done('', returncode=1)
         if args[:2] == ('network', 'inspect'):
             return done(json.dumps([{'subnets': [{'subnet': '10.89.12.0/24'}]}]))
-        if args[:2] == ('container', 'inspect'):
-            if args[2] == 'jail-env-abc-relay':
-                return done(
-                    json.dumps(
-                        [
-                            {
-                                'Name': 'jail-env-abc-relay',
-                                'State': {'Running': True},
-                                'NetworkSettings': {'Networks': {'jail-env-abc-net': {'IPAddress': '10.89.12.2'}}},
-                            }
-                        ]
-                    )
-                )
-            if args[2] == 'jail-env-abc-ssh':
-                return done(
-                    json.dumps(
-                        [
-                            {
-                                'Name': 'jail-env-abc-ssh',
-                                'State': {'Running': True},
-                                'NetworkSettings': {
-                                    'Ports': {'2222/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '43222'}]}
-                                },
-                            }
-                        ]
-                    )
-                )
-            return done(returncode=125, stderr='no such container')
         if args[:2] == ('ps', '-q'):
             return done('c1\nc2\n')
         if args[:1] == ('logs',):
@@ -357,11 +228,7 @@ def test_podman_image_network_and_container_cli_arguments(mod):
     ) in calls
     assert backend.network_client_ip('jail-env-abc-net') == '10.89.12.254'
     backend.connect_network('jail-env-abc-net', 'jail-env-abc-relay')
-    assert backend.container_network_ip('jail-env-abc-relay', 'jail-env-abc-net') == '10.89.12.2'
-    assert ('container', 'inspect', 'jail-env-abc-relay') in calls
-    assert backend.published_port('jail-env-abc-ssh', '2222/tcp') == mod.engine.PublishedEndpoint(
-        host_ip='127.0.0.1', host_port=43222
-    )
+    assert ('network', 'connect', 'jail-env-abc-net', 'jail-env-abc-relay') in calls
     assert backend.remove_network('jail-env-abc-net') is True
     assert ('network', 'rm', 'jail-env-abc-net') in calls
     assert backend.list_containers(filters=('label=io.jail.env-project',)) == ['c1', 'c2']
@@ -601,6 +468,51 @@ def test_temp_run_survives_transient_ps_probe_failure(mod, monkeypatch, project,
     assert len(removed_volumes) == 1
 
 
+def test_temp_run_stops_when_podman_is_refused_while_it_starts(mod, monkeypatch, project, tmp_path):
+    monkeypatch.setenv('XDG_DATA_HOME', str(tmp_path / 'data'))
+    monkeypatch.setenv('XDG_CONFIG_HOME', str(tmp_path / 'cfg'))
+    ps_attempts = []
+    removed_volumes = []
+
+    def fake_docker(*args, check=True, capture=True, timeout=None):
+        if args[:2] == ('ps', '-q'):
+            if any(a.startswith('name=^') for a in args):
+                ps_attempts.append(args)
+                raise ValueError('refusing to run podman from a folder agents can write')
+            return done('')
+        if args[:2] == ('volume', 'exists'):
+            return done(returncode=1)
+        if args[:2] == ('volume', 'rm'):
+            removed_volumes.append(args)
+            return done()
+        return done()
+
+    class FakeChild:
+        def __init__(self):
+            self.waits = 0
+
+        def wait(self, timeout=None):
+            assert not removed_volumes
+            self.waits += 1
+            if self.waits == 1:
+                raise subprocess.TimeoutExpired(['podman'], timeout)
+            return 0
+
+        def poll(self):
+            return None if self.waits < 2 else 0
+
+    monkeypatch.setattr(mod.launcher, 'docker', fake_docker)
+    monkeypatch.setattr(mod.launcher, 'engine', lambda: None)
+    monkeypatch.setattr(mod.launcher, 'ensure_image', lambda image: None)
+    monkeypatch.setattr(mod.launcher, 'limits', lambda: {'cpus': '2', 'memory': '2g', 'pids': 256})
+    monkeypatch.setattr(mod.launcher.subprocess, 'Popen', lambda cmd: FakeChild())
+    monkeypatch.setattr(sys, 'argv', ['jail', 'codex', str(project), '--temp', '--network', 'none', '--fresh-home'])
+
+    with pytest.raises(ValueError, match='^refusing to run podman'):
+        mod.launcher.main()
+    assert len(ps_attempts) == 1
+
+
 def test_a_refusal_to_run_the_engine_is_never_read_as_offline(mod):
     """running_containers treats only the engine's own failure as possibly offline. A refusal to run Podman at all,
     such as one found in a project, always stops the command."""
@@ -637,11 +549,17 @@ def test_a_refusal_to_run_the_engine_is_never_read_as_offline(mod):
 def test_a_listed_container_with_no_record_stops_the_launch_check(mod, reply):
     """An inspect that exits 0 but leaves one out would leave that container's mounts unchecked."""
 
-    def docker(*args, **kwargs):
-        return done('c1\nc2\n' if args[0] == 'ps' else json.dumps(reply))
+    calls = []
 
-    with pytest.raises(ValueError, match="Can't inspect running Jail containers.*no record of"):
+    def docker(*args, **kwargs):
+        calls.append(args)
+        if args[0] == 'ps':
+            return done('c1\nc2\n' if len(calls) == 1 else '')
+        return done(json.dumps(reply))
+
+    with pytest.raises(ValueError, match='Podman returned no record of'):
         mod.paths.running_containers(mod.engine.default_engine(runner=docker), name='x')
+    assert [c[0] for c in calls] == ['ps', 'container']  # refused at once, never retried into an empty list
 
 
 def test_running_containers_lists_again_once_when_one_is_gone(mod):

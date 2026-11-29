@@ -1080,8 +1080,8 @@ def mapping(*sizes):
 
 
 def test_doctor_passes_a_full_user_id_range(jail):
-    status, detail = jail.doctor.id_mappings({'uidmap': mapping(1, 1000000), 'gidmap': mapping(1, 1000000)})
-    assert status == 'ok' and '1000001 user' in detail
+    ok, detail = jail.jail_env.podman.check_id_mappings({'uidmap': mapping(1, 1000000), 'gidmap': mapping(1, 1000000)})
+    assert ok and '1000001 user' in detail
 
 
 @pytest.mark.parametrize('system, location', [('Darwin', 'inside the Podman machine (enter it with podman machine ssh)'),
@@ -1089,15 +1089,15 @@ def test_doctor_passes_a_full_user_id_range(jail):
 def test_doctor_fails_a_single_mapped_id_and_says_how_to_fix_it(jail, monkeypatch, system, location):
     """The state an emptied /etc/subuid leaves: only your own ID, so every image fails with permission denied."""
     monkeypatch.setattr(jail.doctor.platform, 'system', lambda: system)
-    status, detail = jail.doctor.id_mappings({'uidmap': mapping(1), 'gidmap': mapping(1, 1000000)})
-    assert status == 'fail' and 'permission denied' in detail and location in detail
+    ok, detail = jail.jail_env.podman.check_id_mappings({'uidmap': mapping(1), 'gidmap': mapping(1, 1000000)})
+    assert not ok and 'permission denied' in detail and location in detail
     assert 'unused ranges' in detail and 'keep existing mappings' in detail
     assert 'podman system migrate as that user on the same system' in detail
 
 
 @pytest.mark.parametrize('reported', [None, {}, {'uidmap': [{'size': '1'}], 'gidmap': []}])
 def test_doctor_fails_mappings_it_cannot_read(jail, reported):
-    assert jail.doctor.id_mappings(reported)[0] == 'fail'
+    assert not jail.jail_env.podman.check_id_mappings(reported)[0]
 
 
 def test_doctor_runs_the_user_id_check_on_podmans_own_report(jail, monkeypatch, fake_engine):
