@@ -37,21 +37,25 @@ def engine(mounts, label='jail.project', fail=False, calls=None, inspect_fails=0
                 return subprocess.CompletedProcess(a, 125, stdout='', stderr='machine stopped')
             listed = a[-1] == f'label={label}' and not (gone and failures[0] < inspect_fails)
             return subprocess.CompletedProcess(a, 0, stdout='c1\n' if listed else '', stderr='')
-        if a[:2] == ('inspect', 'c1'):
+        if a[:3] == ('container', 'inspect', 'c1'):
             if failures[0]:
                 failures[0] -= 1
                 return subprocess.CompletedProcess(a, 125, stdout='', stderr='no such container c1')
             return subprocess.CompletedProcess(
-                a, 0, stdout=json.dumps([{'Name': '/other', 'Mounts': mounts}]), stderr=''
+                a, 0, stdout=json.dumps([{'Id': 'c1', 'Name': '/other', 'Mounts': mounts}]), stderr=''
             )
         return subprocess.CompletedProcess(a, 0, stdout='', stderr='')
 
     return docker
 
 
+def backed(docker):
+    return importlib.import_module('engine').default_engine(runner=docker)
+
+
 def check(jail, sources, docker):
     """Pass the launch gate with these (what, path[, writable]) sources, writable unless given, and let go."""
-    jail.paths.launch_gate([(s[0], s[1], s[2] if len(s) > 2 else True) for s in sources], docker).close()
+    jail.paths.launch_gate([(s[0], s[1], s[2] if len(s) > 2 else True) for s in sources], backed(docker)).close()
 
 
 def bind(source, rw=True):
@@ -131,11 +135,11 @@ def test_launches_are_serialized_from_the_check_until_the_container_runs(jail, t
     other unchecked. The gate holds one host-wide lock until the caller closes it."""
     import threading
 
-    gate = jail.paths.launch_gate([('Project', tree, True)], engine([]))
+    gate = jail.paths.launch_gate([('Project', tree, True)], backed(engine([])))
     entered = threading.Event()
 
     def second():
-        jail.paths.launch_gate([('Project', tree / 'inner', True)], engine([])).close()
+        jail.paths.launch_gate([('Project', tree / 'inner', True)], backed(engine([]))).close()
         entered.set()
 
     thread = threading.Thread(target=second)
@@ -185,7 +189,7 @@ def test_temp_holds_the_gate_until_its_container_runs(jail, tree, monkeypatch):
 def test_the_labels_listed_are_jails_own(jail):
     """The two labels Jail puts on running containers: shared ones (and sidecars), and --temp runs."""
     calls = []
-    jail.paths.running_containers(engine([], calls=calls))
+    jail.paths.running_containers(backed(engine([], calls=calls)))
     listed = {c[-1] for c in calls if c[:2] == ('ps', '-q')}
     assert listed == {f'label={jail.jail_env.LABEL}', 'label=jail.project'}
     assert 'jail.project' in jail.launcher.plan('claude', ROOT / 'tests')['services']['agent']['labels']

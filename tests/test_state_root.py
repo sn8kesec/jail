@@ -241,13 +241,17 @@ def test_a_legacy_root_stops_a_one_off_run(jail, project, tmp_path, monkeypatch)
 TAG = '0123456789abcdef'
 
 
+def backed(docker):
+    return importlib.import_module('engine').default_engine(runner=docker)
+
+
 def running(*mounts, name='jail-env-' + TAG):
     def docker(*a, check=True, **k):
         if a[:2] == ('image', 'inspect'):
             return subprocess.CompletedProcess(a, 0, stdout='', stderr='')
         if a[:2] == ('ps', '-q'):
             return subprocess.CompletedProcess(a, 0, stdout='c1\n', stderr='')
-        assert a[:2] == ('inspect', 'c1'), a
+        assert a[:3] == ('container', 'inspect', 'c1'), a
         info = [{'Id': 'c1', 'Name': '/' + name, 'Mounts': list(mounts)}]
         return subprocess.CompletedProcess(a, 0, stdout=json.dumps(info), stderr='')
     return docker
@@ -265,7 +269,7 @@ def test_a_live_container_from_a_legacy_root_stops_every_start(jail, project, tm
         source.mkdir(parents=True)
     jail.jail_env.DEFAULT_STATE.mkdir(parents=True)
     with pytest.raises(ValueError, match=f'podman rm -f jail-env-{TAG}'):
-        jail.paths.launch_gate([('Project', project, True)], running(policy_mount(source)))
+        jail.paths.launch_gate([('Project', project, True)], backed(running(policy_mount(source))))
 
 
 @pytest.mark.parametrize('spelling', ['plain', 'symlinked', 'gone'])
@@ -277,14 +281,14 @@ def test_containers_under_the_state_root_dont(jail, project, tmp_path, monkeypat
         link = tmp_path / 'home-link'
         link.symlink_to(Path.home())
         monkeypatch.setattr(Path, 'home', lambda: link)
-    jail.paths.launch_gate([('Project', project, True)], running(policy_mount(source))).close()
+    jail.paths.launch_gate([('Project', project, True)], backed(running(policy_mount(source)))).close()
 
 
 def test_the_gate_itself_refuses_a_legacy_root(jail, project, tmp_path):
     (tmp_path / 'ext/state').mkdir(parents=True)
     listed(jail, tmp_path / 'ext/state')
     with pytest.raises(ValueError, match='jail doctor'):
-        jail.paths.launch_gate([('Project', project, True)], lambda *a, **k: pytest.fail('asked the engine'))
+        jail.paths.launch_gate([('Project', project, True)], backed(lambda *a, **k: pytest.fail('asked the engine')))
 
 
 # ---- Doctor and the project lock ----------------------------------------------------------------------
@@ -356,7 +360,7 @@ def test_doctor_and_start_find_a_surviving_legacy_sidecar(jail, project, tmp_pat
     assert f'{name} uses legacy state at {source}' in detail
     assert f'podman network rm jail-env-{TAG}-net jail-env-{TAG}-out' in detail
     with pytest.raises(ValueError, match=name):
-        jail.paths.launch_gate([('Project', project, True)], docker)
+        jail.paths.launch_gate([('Project', project, True)], backed(docker))
 
 
 @pytest.mark.parametrize('via_connect', [False, True])
@@ -381,7 +385,7 @@ def test_a_masked_legacy_root_still_blocks_replacing_a_shared_container(jail, pr
 def test_a_one_off_image_volume_is_not_a_legacy_state_bind(jail, project):
     volume = dict(policy_mount('/var/lib/containers/storage/volumes/example/_data'), Type='volume')
     docker = running(volume, name='jail-session-example')
-    jail.paths.launch_gate([('Project', project, True)], docker).close()
+    jail.paths.launch_gate([('Project', project, True)], backed(docker)).close()
 
 
 def test_net_deny_reports_a_legacy_relay_even_with_default_policy_present(jail, project, tmp_path, monkeypatch, capsys):
@@ -675,7 +679,7 @@ def test_policy_verification_retries_when_the_relay_has_not_seen_a_publish(jail,
         checksum = hashlib.sha256(path.read_bytes()).hexdigest()
         return subprocess.CompletedProcess(args, 0, stdout=checksum + '\n', stderr='')
 
-    policy.verify_mounted(tmp_path, 'relay', docker)
+    policy.verify_mounted(tmp_path, 'relay', backed(docker))
     assert len(timeouts) == 2
     assert 0 < timeouts[1] < timeouts[0] <= policy.MOUNT_VERIFY_TIMEOUT
 

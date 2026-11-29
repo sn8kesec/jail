@@ -12,8 +12,9 @@ import sys
 import time
 from pathlib import Path
 
+import engine as engine_mod
 from paths import data_dir, legacy_containers, plain, retire_project_hint, running_containers, state_path_symlink
-from podman import docker, local_engine_offline
+from podman import docker
 
 
 def policy_project(path):
@@ -30,7 +31,7 @@ def require_current_shared_relay(project, *, rule_saved=False):
     tag, _, relay, _, _ = jail_env.names(project)
     prefix = 'Rule saved for the next start. ' if rule_saved else ''
     try:
-        infos = running_containers(jail_env.docker, name=relay, allow_offline=True)
+        infos = running_containers(jail_env.backend(), name=relay, allow_offline=True)
         for base, container, source in legacy_containers(infos):
             if container == relay:
                 raise ValueError(
@@ -38,7 +39,7 @@ def require_current_shared_relay(project, *, rule_saved=False):
                 )
         if infos:
             folder = Path(jail_env.DEFAULT_STATE) / tag / 'relay'
-            policy.verify_mounted(folder, relay, jail_env.docker)
+            policy.verify_mounted(folder, relay, jail_env.backend())
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise ValueError(f'{prefix}{exc}') from exc
 
@@ -128,7 +129,7 @@ def views(project):
         try:
             info = jail_env.inspect(relay)
         except FileNotFoundError:
-            if local_engine_offline(jail_env.docker):
+            if jail_env.engine_offline():
                 break
             raise
         if not (info and info.get('State', {}).get('Running')):
@@ -175,9 +176,10 @@ def blocked(project, as_json=False):
 
     names = [jail_env.names(project)[2]] + [d.name + '-relay' for d in live_policy_dirs(project) if d.name != 'relay']
     seen = {}
+    backend = engine_mod.default_engine(runner=docker)
     for name in names:
-        out = docker('logs', '--tail', '2000', name, check=False)
-        for line in (out.stderr or '').splitlines() + (out.stdout or '').splitlines():
+        stdout, stderr = backend.logs(name, tail=2000)
+        for line in stderr.splitlines() + stdout.splitlines():
             try:
                 row = json.loads(line)
             except ValueError:

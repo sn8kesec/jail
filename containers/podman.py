@@ -151,10 +151,15 @@ def engine_operation():
         _ENGINE_ROUTE.reset(token)
 
 
+def command_prefix():
+    """Executable and connection flags for the active Podman route."""
+    return [hosttools.find('podman'), *(_ENGINE_ROUTE.get() or connection_args())]
+
+
 def docker(*args, capture=True, check=True, timeout=120):
     # Compatibility function for the extracted optional SSH helper; always Podman.
     words = list(map(str, args))
-    prefix = [hosttools.find('podman'), *(_ENGINE_ROUTE.get() or connection_args())]
+    prefix = command_prefix()
     if words and words[0] in ('run', 'create'):
         if not any(w.startswith('--userns') for w in words):
             words.insert(1, '--userns=keep-id')

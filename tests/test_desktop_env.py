@@ -128,7 +128,7 @@ def test_desktop_helper_runtime_is_on_container_local_tmpfs(monkeypatch):
 
 def test_relay_keeps_public_dns_and_environment_reaches_it_by_host_entry():
     # An internal network's resolver answers only container names; listed first, it broke the relay.
-    assert in_source("'network','create','--internal','--disable-dns'")
+    assert in_source('create_network(network,internal=True,disable_dns=True')
     assert in_source("'--add-host','agent-proxy:'+proxy")
     assert not in_source("'--alias','agent-proxy'")
 
