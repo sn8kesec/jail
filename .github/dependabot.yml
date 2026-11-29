@@ -1,0 +1,11 @@
+# Dependabot's daily interval skips weekends.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /containers/cli
+    schedule:
+      interval: cron
+      cronjob: '0 10 * * *'
+    allow:
+      - dependency-name: '@openai/codex'
+    open-pull-requests-limit: 1

@@ -1,0 +1,4 @@
+#!/bin/sh
+# /usr/local/bin/gh: with the optional GitHub token broker, gives one gh process a short-lived token;
+# without it, runs the real gh unchanged.
+exec /opt/venv/bin/python -I /opt/agent-environment/github_client.py gh "$@"

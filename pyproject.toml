@@ -1,0 +1,22 @@
+[project]
+name = "jail-containers"
+version = "0.1.0"
+description = "Podman environments and local quality-of-life helpers for native coding agents"
+requires-python = ">=3.12"
+license = "MIT"
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+include = ["containers/*.py"]
+
+[tool.ruff.format]
+quote-style = "preserve"
+
+[tool.ruff.lint]
+select = ["E401", "E701", "E702", "E703"]

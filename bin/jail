@@ -1,0 +1,47 @@
+#!/bin/sh
+set -eu
+# Keep only absolute PATH entries outside the active virtual or conda environment: it may be a project's, which
+# agents can write. The controller searches trusted folders first and drops a project's (containers/hosttools.py).
+venv="${VIRTUAL_ENV:-/-}" conda="${CONDA_PREFIX:-/-}"
+venv="${venv%/}" conda="${conda%/}"
+clean=
+set -f
+IFS=:
+for dir in ${PATH:-}; do
+  case "$dir" in /*) ;; *) continue ;; esac
+  case "$dir" in "$venv"|"$venv"/*|"$conda"|"$conda"/*) continue ;; esac
+  clean="${clean:+$clean:}$dir"
+done
+unset IFS
+set +f
+PATH="${clean:-/usr/bin:/bin}"  # never empty: an empty PATH searches the current folder
+export PATH
+# Only these folders, or an absolute JAIL_PYTHON: even a version probe runs a candidate's .pth files, so no name is
+# looked up on PATH, where a project's own folder may be. Desktop apps run this with a minimal PATH; pick 3.12+.
+usable() {  # never one in the active virtual or conda environment, which may be a project's
+  case "$1" in "$venv"/*|"$conda"/*) return 1 ;; /*) ;; *) return 1 ;; esac
+  [ -f "$1" ] && [ -x "$1" ] && "$1" -I -c 'import sys;sys.exit(sys.version_info<(3,12))' 2>/dev/null
+}
+PYTHON=
+if [ -n "${JAIL_PYTHON:-}" ]; then
+  if ! usable "$JAIL_PYTHON"; then
+    echo "jail: JAIL_PYTHON must be the absolute path of a Python 3.12 or newer, outside the active virtual or conda environment: $JAIL_PYTHON" >&2; exit 1
+  fi
+  PYTHON="$JAIL_PYTHON"
+else
+  for candidate in /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3 /usr/local/bin/python3.12 /usr/local/bin/python3 /usr/bin/python3 /usr/bin/python3.15 /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 "${HOME:-}/.local/bin/python3.12"; do
+    if usable "$candidate"; then PYTHON="$candidate"; break; fi
+  done
+fi
+if [ -z "$PYTHON" ]; then
+  if [ "${1:-}" = doctor ]; then  # jail doctor starts here, so it can report what Python itself needs
+    echo "Runtime readiness"
+    echo "  fail    python          3.12 or newer not found in /opt/homebrew/bin, /usr/local/bin, /usr/bin or ~/.local/bin (macOS: brew install python)"
+    if command -v podman >/dev/null 2>&1; then echo "  ok      podman          $(command -v podman) (checked fully once Python is there)"
+    else echo "  fail    podman          not installed (macOS: brew install podman; Linux: your package manager)"; fi
+  fi
+  echo "jail: needs Python 3.12+; none found in /opt/homebrew/bin, /usr/local/bin, /usr/bin, or ~/.local/bin (an active virtual or conda environment is never used; JAIL_PYTHON names another)" >&2;exit 1
+fi
+# -I: isolated, so Python never imports a module from the folder you run this in (it may be a project).
+ROOT="$("$PYTHON" -I -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve().parents[1])' "$0")"
+exec "$PYTHON" -E -s "$ROOT/containers/launcher.py" "$@"

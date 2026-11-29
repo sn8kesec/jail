@@ -1,0 +1,196 @@
+# Real-container integration tests: installs Jail the way a person does (install.sh, which runs jail setup
+# and then jail doctor, which must pass) and then runs integration/ against rootless Podman. Like ci.yml it runs untrusted PR code, so it gets no
+# secrets, a read-only token and pinned actions.
+#
+# When it runs:
+# - by hand (workflow_dispatch), on any branch, a draft's included;
+# - only in the public repository sn8kesec/jail, where Actions minutes are free: a pull request that changes
+#   the runtime, once it's ready for review (a fork's too), and daily when main has changed since its latest
+#   test run, or that run failed, or main's last successful run is a week old (the decide job).
+#   Other repositories run the suite only by manual dispatch.
+name: integration
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - "containers/**"
+      - "statusline/**"      # copied into the image, like git-workflow/
+      - "git-workflow/**"
+      - "bin/**"
+      - "install.sh"
+      - "integration/**"
+      - ".github/workflows/integration.yml"
+  schedule:
+    - cron: "17 6 * * *"   # daily in the public repository; decide skips it when main is already tested
+  workflow_dispatch:
+    inputs:
+      decide_only:
+        description: "Only show what the daily run would decide; run no tests"
+        type: boolean
+        default: false
+      max_age_days:
+        description: "decide_only: days after which a passing main is tested again"
+        default: "7"
+      sha:
+        description: "decide_only: the commit to decide for (default: this run's)"
+        default: ""
+      history_workflow:
+        description: "decide_only: the workflow whose history is read"
+        default: "integration.yml"
+
+permissions: {}
+
+concurrency:
+  # Each event gets a group of its own, so a daily run never cancels a run started by hand, and a decide_only
+  # dispatch gets one too, so it never cancels a real test run of the same branch.
+  group: integration-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}${{ inputs.decide_only && '-decide' || '' }}
+  cancel-in-progress: true
+
+jobs:
+  decide:
+    # Only the daily run (and a decide_only dispatch) asks; it may only skip a run that already passed.
+    if: >-
+      (github.event_name == 'schedule' && github.repository == 'sn8kesec/jail') ||
+      (github.event_name == 'workflow_dispatch' && inputs.decide_only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read  # to check out the script
+      actions: read   # to read this workflow's earlier runs
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test main again?
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ inputs.sha || github.sha }}
+          MAX_AGE_DAYS: ${{ inputs.max_age_days || '7' }}
+          HISTORY_WORKFLOW: ${{ inputs.history_workflow || 'integration.yml' }}
+        run: python3 -I .github/scripts/integration_decide.py
+
+  rootless-podman:
+    needs: decide
+    # !cancelled(), not always(): a skipped decide (pull requests, ordinary dispatches) must not skip this job
+    # through needs, but a run cancelled by a newer push must stop. A decide that failed outright counts as "run".
+    if: >-
+      !cancelled() && (
+        (github.event_name == 'pull_request' && !github.event.pull_request.draft && github.repository == 'sn8kesec/jail') ||
+        (github.event_name == 'workflow_dispatch' && !inputs.decide_only) ||
+        (github.event_name == 'schedule' && github.repository == 'sn8kesec/jail' &&
+          (needs.decide.result != 'success' || needs.decide.outputs.run != 'false'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: Check the AppArmor opt-in on the Ubuntu runner
+        id: apparmor
+        run: |
+          key=kernel.apparmor_restrict_unprivileged_userns
+          config=/etc/sysctl.d/60-jail-userns.conf
+          test ! -e "$config"
+          test ! -L "$config"
+          sudo sysctl -w "$key=1"
+          ./install.sh --yes --prereqs-only --lift-apparmor-userns
+          test "$(sysctl -n "$key")" = 0
+          test "$(cat "$config")" = "$(printf '%s\n%s' '# Managed by Jail bootstrap' "$key=0")"
+      - name: Rootless Podman and its API socket
+        run: |
+          podman version
+          test "$(podman info --format '{{.Host.Security.Rootless}}')" = true
+          systemctl --user enable --now podman.socket || (podman system service --time=0 >/tmp/podman-service.log 2>&1 &)
+          for i in $(seq 30); do podman info >/dev/null 2>&1 && break; sleep 1; done
+      - name: Base image pins are multi-arch indexes that keep the earlier arm64 images
+        run: |
+          python3 - <<'PY'
+          import json, subprocess, sys
+          pins = json.load(open("containers/build-images.json"))
+          ok = True
+          for kind in ("node", "python"):
+              raw = subprocess.run(["skopeo", "inspect", "--raw", "docker://" + pins[kind]], capture_output=True, text=True)
+              if raw.returncode:
+                  print(f"::error title={kind} pin::{raw.stderr[-400:]}"); ok = False; continue
+              index = json.loads(raw.stdout)
+              entries = {(m["platform"]["os"], m["platform"]["architecture"]): m["digest"] for m in index.get("manifests", [])
+                         if m.get("platform", {}).get("os") == "linux" and m["platform"].get("architecture") in ("amd64", "arm64")
+                         and not m["platform"].get("variant", "v8").startswith("v7")}
+              if "index" not in index.get("mediaType", "") and "manifest.list" not in index.get("mediaType", ""):
+                  print(f"::error title={kind} pin::not an image index: {index.get('mediaType')}"); ok = False
+              if ("linux", "amd64") not in entries:
+                  print(f"::error title={kind} pin::no linux/amd64 entry"); ok = False
+              if entries.get(("linux", "arm64")) != pins["arm64Manifests"][kind]:
+                  print(f"::error title={kind} pin::linux/arm64 entry {entries.get(('linux', 'arm64'))} != earlier pin"); ok = False
+              print(f"::notice title={kind} pin::{pins[kind]} lists {sorted(a for _, a in entries)}")
+          sys.exit(0 if ok else 1)
+          PY
+      - name: Install hash-pinned test dependencies
+        run: "python -m pip install --require-hashes --only-binary=:all: -r tests/requirements.txt"
+      - name: install.sh (prerequisites, jail setup, then jail doctor, which must report ready)
+        run: |
+          set -o pipefail
+          ./install.sh --yes 2>&1 | tee "$RUNNER_TEMP/setup.log"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Integration tests
+        env:
+          JAIL_INTEGRATION: "1"
+        run: |
+          set -o pipefail
+          python -m pytest integration -v -p no:cacheprovider --junitxml=integration.xml 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: Test counts (always reported, so an all-skipped run can't pass unnoticed)
+        if: always()
+        run: |
+          python - <<'PY'
+          import os, sys, xml.etree.ElementTree as ET
+          if not os.path.exists("integration.xml"):
+              print("::error title=integration counts::no results file"); sys.exit(1)
+          s = ET.parse("integration.xml").getroot()
+          s = s if s.tag == "testsuite" else s.find("testsuite")
+          total, skipped = int(s.get("tests")), int(s.get("skipped"))
+          failed = int(s.get("failures")) + int(s.get("errors"))
+          print(f"::notice title=integration counts::{total - skipped - failed} passed, {failed} failed, {skipped} skipped of {total}")
+          if skipped:
+              print("::error title=integration counts::real-container tests were skipped; they must all run in this job"); sys.exit(1)
+          PY
+      - name: Report failures as annotations
+        if: failure()
+        run: |
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          if os.path.exists("integration.xml"):
+              for case in ET.parse("integration.xml").iter("testcase"):
+                  for bad in list(case.findall("failure")) + list(case.findall("error")):
+                      msg = (bad.get("message") or "").replace("\n", " ")[:600]
+                      print(f"::error title={case.get('name')}::{msg}")
+          PY
+          # The tail of each step's output as one annotation, readable through the API without log access.
+          for f in setup tests; do
+            log="$RUNNER_TEMP/$f.log"
+            [ -s "$log" ] || continue
+            python - "$log" "$f" <<'PY'
+          import sys
+          text = open(sys.argv[1], errors="replace").read()[-6000:]
+          text = text.replace("%", "%25").replace("\r", "").replace("\n", "%0A")
+          print(f"::error title={sys.argv[2]} output (tail)::{text}")
+          PY
+          done
+          podman ps -a --format '{{.Names}} {{.Status}}' | sed 's/^/::warning title=container::/' || true
+      - name: Verify AppArmor undo
+        if: always() && steps.apparmor.outcome == 'success'
+        run: |
+          ./install.sh --yes --undo-apparmor-userns
+          test "$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)" = 1
+          test ! -e /etc/sysctl.d/60-jail-userns.conf
+          test ! -L /etc/sysctl.d/60-jail-userns.conf

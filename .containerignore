@@ -1,0 +1,11 @@
+.git
+.venv
+.agent-context
+__pycache__
+.pytest_cache
+.env
+.env.*
+*.pem
+*.key
+build
+dist

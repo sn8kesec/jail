@@ -1,0 +1,62 @@
+{
+  "schema": 1,
+  "about": "Reviewed relay destinations. Exact host and port only: no wildcards, no IP addresses. Change through a pull request.",
+  "default": ["openai", "anthropic", "github", "pypi", "npm", "openai-docs"],
+  "presets": {
+    "openai": {
+      "about": "Codex sign-in and API",
+      "destinations": [
+        {"host": "chatgpt.com", "reason": "Codex backend, ChatGPT sign-in and Remote Control"},
+        {"host": "api.openai.com", "reason": "OpenAI API"},
+        {"host": "auth.openai.com", "reason": "Codex sign-in"},
+        {"host": "auth0.openai.com", "reason": "Codex sign-in"},
+        {"host": "platform.openai.com", "reason": "API key sign-in"}
+      ]
+    },
+    "openai-docs": {
+      "about": "OpenAI documentation that Codex reads",
+      "destinations": [
+        {"host": "developers.openai.com", "reason": "OpenAI developer docs"},
+        {"host": "learn.chatgpt.com", "reason": "Codex docs"}
+      ]
+    },
+    "anthropic": {
+      "about": "Claude Code and Claude Desktop SSH sessions",
+      "destinations": [
+        {"host": "api.anthropic.com", "reason": "Claude API, feature flags, Remote Control"},
+        {"host": "claude.ai", "reason": "Account and token refresh"},
+        {"host": "platform.claude.com", "reason": "Console sign-in"},
+        {"host": "downloads.claude.ai", "reason": "Claude Desktop engine download"}
+      ]
+    },
+    "github": {
+      "about": "git over HTTPS and gh for the default git workflow",
+      "destinations": [
+        {"host": "github.com", "reason": "git over HTTPS"},
+        {"host": "api.github.com", "reason": "gh and pull requests"}
+      ]
+    },
+    "github-extended": {
+      "about": "GitHub downloads, release assets and uploads; these serve content from any user",
+      "destinations": [
+        {"host": "codeload.github.com", "reason": "Archive downloads"},
+        {"host": "objects.githubusercontent.com", "reason": "Release assets"},
+        {"host": "raw.githubusercontent.com", "reason": "Raw files"},
+        {"host": "uploads.github.com", "reason": "Release uploads"}
+      ]
+    },
+    "pypi": {
+      "about": "Python packages",
+      "destinations": [
+        {"host": "pypi.org", "reason": "Package index"},
+        {"host": "files.pythonhosted.org", "reason": "Package files"}
+      ]
+    },
+    "npm": {
+      "about": "npm packages",
+      "destinations": [
+        {"host": "registry.npmjs.org", "reason": "Package registry"}
+      ]
+    }
+  }
+}
