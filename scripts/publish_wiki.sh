@@ -23,7 +23,7 @@ if not publishing:
 
 pages = {
     "Configuration", "Desktop-apps", "GitHub", "Home", "Network",
-    "Profiles", "Remote-Control", "Security", "Setup",
+    "Profiles", "Remote-Control", "Roadmap", "Security", "Setup",
 }
 expected = {f"{page}.md" for page in pages}
 if {path.name for path in source.glob("*.md")} != expected:
