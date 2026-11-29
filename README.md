@@ -12,6 +12,7 @@ Jail is designed for operators and developers who want to run coding agents in a
 - [Common commands](#common-commands)
 - [Documentation](#documentation)
 - [Verification and contributing](#verification-and-contributing)
+- [TODO](#todo)
 - [License](#license)
 
 ## Requirements
@@ -113,6 +114,20 @@ Full guides live in the [wiki](wiki/Home.md):
 - [Verification](VERIFICATION.md) lists what the offline test suite, rootless Podman integration suite, and bootstrap checks verify.
 - [Contributing](CONTRIBUTING.md) explains how to run the fast and container test suites locally and preview wiki changes.
 - [Git workflow defaults](git-workflow/README.md) and [Claude Code status line](statusline/README.md) document the standalone helper kits included in the image.
+
+## TODO
+
+Planned work after the initial public release, in rough order. These are plans rather than commitments; each item must pass the applicable isolation, mount, and egress checks in [VERIFICATION.md](VERIFICATION.md) before release.
+
+| Area | Planned work |
+| --- | --- |
+| Host and engine foundation | Separate container-engine calls from controller policy behind a shared contract, add macOS/Podman integration coverage alongside the Ubuntu suite, and validate the Windows/WSL2 boundary. |
+| Configurable workload images | Add persistent host-configured image selection for shared containers (building on `--image` for temporary runs): official lean and developer variants first, then organization-maintained custom images with digest pinning, provenance checks, and rollback. |
+| Predictable app aliases | Register readable SSH aliases (such as `jail-my-project`, adding a stable short suffix when two projects share a folder name) while keeping hashed internal identities, pinned host keys, and safe upgrades. |
+| Windows and Debian-family support | Extend the real-container suite to Debian, add upgrade and recovery checks on Debian and Ubuntu, and qualify Windows 11 with a WSL2 controller (currently best effort) and Windows OpenSSH. |
+| Docker parity | Add Docker as an opt-in backend alongside default Podman: qualify rootless Docker Engine on Linux and WSL2 and Docker Desktop Linux containers (under its separate VM trust boundary) separately against the full isolation suite. |
+| Additional harnesses and apps | Add terminal and Agent Client Protocol (ACP) harnesses (starting with Grok Build and Toad, later GitHub Copilot CLI), then qualify desktop routes (Antigravity Remote SSH, OpenCode loopback server, Cursor, and VS Code Remote SSH) one surface at a time. |
+| Controlled web search broker | Prototype an opt-in, query-only search broker with host-side per-query approval, a destination-restricted egress gateway, and provider built-in search disabled by default. |
 
 ## License
 
