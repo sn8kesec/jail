@@ -61,13 +61,15 @@ def pin_workspace(cfg, workspace):
 
 
 def apply_codex_defaults(cfg):
-    """Set project_doc_max_bytes = 65536 on existing and seeded profiles when unset, keeping any chosen value."""
+    """Fill unset defaults on existing and seeded profiles without overwriting operator choices."""
     import tomllib
 
     raw = cfg.read_text()
     current = tomllib.loads(raw) if raw.strip() else {}
-    if 'project_doc_max_bytes' not in current:
-        cfg.write_text('project_doc_max_bytes = 65536\n' + raw)
+    defaults = {'approvals_reviewer': 'auto_review', 'project_doc_max_bytes': 65536}
+    missing = ''.join(f'{key} = {json.dumps(value)}\n' for key, value in defaults.items() if key not in current)
+    if missing:
+        cfg.write_text(missing + raw)
 
 
 def common():

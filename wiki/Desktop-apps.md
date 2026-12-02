@@ -23,14 +23,14 @@ Jail writes two SSH names for the project, included from `~/.ssh/config`: a read
 
 1. Open Settings -> Connections.
 2. Enable the project's SSH alias (`jail-my-project` in the example above) and select the project folder.
-3. Choose "Ask for approval" under the composer. Jail's Codex requirements allow `sandbox_mode` `read-only` or `workspace-write`, `approval_policy = "on-request"` and `approvals_reviewer = "user"`, and a Custom preset must keep to them. According to OpenAI's [sandboxing guide](https://learn.chatgpt.com/docs/sandboxing), "Approve for me" uses `approvals_reviewer = "auto_review"` and "Full access" uses `danger-full-access`, so neither fits. How the app reacts when Codex turns one down has not been checked.
+3. Choose "Approve for me" under the composer to use Codex's automatic reviewer. Choose "Ask for approval" if you want to review requests yourself. A Custom preset must use the `read-only` or `workspace-write` sandbox and the `on-request` approval policy. Jail refuses the unrestricted sandbox used by Full access. [Codex sandboxing guide](https://learn.chatgpt.com/docs/sandboxing)
 
 Codex's own sandbox runs in the container, with the image's bubblewrap, so the app needs nothing installed on your computer for it.
 
 ### T3 Code Desktop
 
 1. Open Settings -> Environments and add an SSH environment using the project's SSH alias.
-2. Point it at the Codex binary installed inside the container, and select Auto-accept edits. T3 Code's Auto mode hands approvals to Codex's automatic reviewer, and its Full access mode turns the sandbox off; Jail's Codex requirements allow neither.
+2. Point it at the Codex binary installed inside the container, and select Auto for Codex's automatic reviewer. Auto-accept edits keeps approval requests with you. Jail refuses the unrestricted sandbox used by Full access.
 3. If a cold macOS Podman machine takes longer to boot than T3 Code's connection timeout, start Jail once from your terminal (`jail claude` or `podman machine start`) and reconnect.
 
 The desktop apps and T3 Code are not qualified for a profile with `network_strict`. See [Strict profiles](Security.md#strict-profiles).

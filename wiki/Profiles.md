@@ -142,7 +142,7 @@ Jail ships no personal skills or rules beyond the [Git workflow kit](GitHub.md).
 Jail keeps your other settings, hooks and instruction text. At each start it changes only these:
 
 - Claude settings: its status line when none is set, its quiet-traffic variables when missing, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) while the profile uses the relay (removed again with `network_mode = "none"`), its own marker keys in `env`, and the profile's [privacy setting](#claude-privacy-settings), which can add, remove or set aside flags.
-- Codex settings: `project_doc_max_bytes = 65536` when unset, and the profile's ChatGPT workspace pin with `forced_login_method`. A different pin stops the start instead of being overwritten.
+- Codex defaults to `approvals_reviewer = "auto_review"` and `project_doc_max_bytes = 65536` when those keys are unset. Jail also applies the profile's ChatGPT workspace pin and `forced_login_method`. A different pin stops the start instead of being overwritten.
 - The Git workflow kit's section between its own markers and its deny rules, once per kit version. A section you delete stays deleted until the kit changes; see [GitHub](GitHub.md) to opt out.
 
 An installer that writes its rules between its own markers and adds a session-start hook that updates them keeps itself current through that hook, as it would on any machine. The check behind this page ran the installer and its update command by hand in a disposable profile home; it did not start a real session.

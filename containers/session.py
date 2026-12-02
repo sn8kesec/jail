@@ -188,7 +188,7 @@ DEFAULTS = {
         'cli_auth_credentials_store = "file"\n'
         'sandbox_mode = "workspace-write"\n'
         'approval_policy = "on-request"\n'
-        'approvals_reviewer = "user"\n'
+        'approvals_reviewer = "auto_review"\n'
         'project_doc_max_bytes = 65536\n'
     ),
 }

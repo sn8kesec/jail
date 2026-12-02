@@ -378,9 +378,9 @@ def test_5_codex_managed_requirements_apply_to_the_shared_container(tmp_path, mo
     req = tomllib.loads((ROOT / 'containers/codex-requirements.toml').read_text())
     assert set(req['allowed_sandbox_modes']) <= {'read-only', 'workspace-write'}
     assert req['allowed_approval_policies'] == ['on-request']
-    assert req['allowed_approvals_reviewers'] == ['user']
+    assert set(req['allowed_approvals_reviewers']) == {'auto_review', 'user'}
     profile = tomllib.loads((ROOT / 'profiles/codex/config.toml').read_text())
-    assert profile['approvals_reviewer'] == 'user'
+    assert profile['approvals_reviewer'] == 'auto_review'
 
 
 @pytest.mark.parametrize('preflight_rc,starts_sshd', [(1, False), (0, True)])

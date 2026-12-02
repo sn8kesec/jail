@@ -1,3 +1,3 @@
 allowed_sandbox_modes = ["read-only", "workspace-write"]
 allowed_approval_policies = ["on-request"]
-allowed_approvals_reviewers = ["user"]
+allowed_approvals_reviewers = ["auto_review", "user"]
