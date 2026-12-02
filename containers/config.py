@@ -209,14 +209,28 @@ def profile_for(project, chosen=None):
 MANAGED_SETTINGS = '/etc/claude-code/managed-settings.json'
 
 
+def _strict_constant(name):
+    raise ValueError(f'{name} is not JSON')
+
+
 def check_managed_settings(data, where):
-    """Refuse a managed_settings file Claude Code couldn't read as a policy: it must be a JSON object."""
+    """Refuse a managed_settings file Claude Code couldn't read as a policy: it must be a strict JSON object
+    (Python's parser alone would accept NaN and Infinity, which Claude Code refuses)."""
     try:
-        value = json.loads(data)
+        value = json.loads(data, parse_constant=_strict_constant)
     except (UnicodeDecodeError, ValueError):
         value = None
     if not isinstance(value, dict):
         raise ValueError(f'{where}: must be a JSON object of Claude Code settings')
+
+
+def refuse_writable_managed_settings(path, project, where):
+    """The agent must not be able to edit its own policy: refuse a managed_settings file in or around the project,
+    which the container mounts writable."""
+    from paths import overlaps
+
+    if overlaps(path, project):
+        raise ValueError(f'{where}: is inside the project, where the agent could change it; keep it outside')
 
 
 UNSET = {

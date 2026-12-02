@@ -325,6 +325,7 @@ def plan(
         outside_credentials(p, where)
         if not p.is_file() or p.is_symlink():
             raise ValueError(f'{where} must be a regular file')
+        config.refuse_writable_managed_settings(p, project, where)
         config.check_managed_settings(p.read_bytes(), where)
         mounts.append({'type': 'bind', 'source': str(p), 'target': config.MANAGED_SETTINGS, 'read_only': True})
     env = {k: os.environ[k] for k in ('TERM', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION') if os.environ.get(k)}
@@ -368,7 +369,7 @@ def mounted_as(target):
     """What a --temp mount is, by where it goes, for messages."""
     if target.startswith('/inputs/'):
         return 'Input'
-    return 'Configuration input' if target.startswith('/run/') else 'Project'
+    return 'Configuration input' if target.startswith('/run/') or target == config.MANAGED_SETTINGS else 'Project'
 
 
 SEED_FILES = ('settings.json', 'config.toml')  # what session.init_profile reads from --settings-dir

@@ -216,6 +216,37 @@ def test_bad_managed_settings_are_refused_before_the_shared_container_starts(jai
             env.ensure(project, tmp_path / 'state', profile='w')
 
 
+def test_managed_settings_with_nan_are_refused(jail, temp_plan, tmp_path):
+    """Python's parser accepts NaN; Claude Code refuses a managed settings file it can't parse."""
+    policy = tmp_path / 'managed.json'
+    policy.write_text('{"feedbackSurveyRate": NaN}')
+    write(f'version = 1\n[defaults]\nprofile = "w"\n[profiles.w]\nmanaged_settings = "{policy}"\n')
+    with pytest.raises(ValueError, match='must be a JSON object'):
+        temp_plan()
+
+
+def test_managed_settings_inside_the_project_are_refused(jail, monkeypatch, temp_plan, project, tmp_path):
+    """The project is mounted writable, so the agent could change a policy kept there."""
+    policy = project / 'managed.json'
+    policy.write_text('{}')
+    write(f'version = 1\n[defaults]\nprofile = "w"\n[profiles.w]\nmanaged_settings = "{policy}"\n')
+    with pytest.raises(ValueError, match='inside the project'):
+        temp_plan()
+    env = jail.jail_env
+    monkeypatch.setattr(env, 'start', lambda *a, **k: pytest.fail('started'))
+    with pytest.raises(ValueError, match='inside the project'):
+        env.ensure(project, tmp_path / 'state', profile='w')
+
+
+def test_a_temp_runs_managed_settings_mount_is_checked_as_a_file(jail, tmp_path):
+    """A real --temp launch checks each bind source by its kind; the policy is a configuration file, not a project."""
+    policy = tmp_path / 'managed.json'
+    policy.write_text('{}')
+    launcher = jail.launcher
+    assert launcher.mounted_as(MANAGED) == 'Configuration input'
+    launcher.mount_source_state([(launcher.mounted_as(MANAGED), str(policy), False)])
+
+
 def test_the_image_has_the_managed_settings_folder():
     """The root file system is read-only, so the mount point's folder comes from the image."""
     assert '/etc/claude-code' in (ROOT / 'containers/Containerfile').read_text()

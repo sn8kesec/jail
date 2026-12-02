@@ -1662,6 +1662,10 @@ def ensure(
                 f'profile {profile} pins ChatGPT workspace {pinned} in {config.path()}; not {workspace_id}'
             )
         files = provider_files(profile)
+        if managed := files.get(config.MANAGED_SETTINGS):
+            config.refuse_writable_managed_settings(
+                managed['source'], project, f'profile {profile} managed_settings in {config.path()}'
+            )
         kept = previous[1] if profile == previous[2] else None  # never carry a pin over to another profile
         configured = config.allow_hosts(project)  # [projects] allow_hosts in config.toml, when the file sets them
         hosts = tuple(allow_hosts) if allow_hosts else tuple(configured) if configured is not None else previous[0]

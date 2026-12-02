@@ -205,6 +205,10 @@ def test_a_profiles_provider_variables_and_ca_reach_shared_container_sessions(pr
     # Claude Code reads its managed policy there; the agent can read it and can't change it.
     assert run('podman', 'exec', agent, 'cat', managed, check=True).stdout == IT_MANAGED_SETTINGS
     assert run('podman', 'exec', agent, 'sh', '-c', f': > {managed}').returncode != 0
+    # A --temp container on the same profile mounts it the same way.
+    temp = run('jail', 'exec', str(project), '--temp', '--', 'sh', '-c', f'cat {managed} && ! : > {managed}',
+               timeout=600, check=True)
+    assert IT_MANAGED_SETTINGS in temp.stdout, temp.stdout
 
 
 def test_desktop_sessions_run_nothing_from_the_profile_home_first(started):
