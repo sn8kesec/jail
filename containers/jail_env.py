@@ -119,8 +119,13 @@ DESKTOP_RUN = 'type=tmpfs,destination=/home/agent/.claude/remote/run,tmpfs-mode=
 MOUNTED_HOME = 'mounted-home.json'
 PENDING_HOME = 'pending-home.json'
 BROKER_BINDING_LABEL = 'io.jail.github-binding'
-# A profile's provider_env and ca_file (config.toml), mounted read-only where session.py reads them, as in --temp.
-PROVIDER_FILES = {'provider_env': '/run/provider-env.json', 'ca_file': '/run/operator-ca.pem'}
+# A profile's provider_env and ca_file (config.toml), mounted read-only where session.py reads them, and its
+# managed_settings where Claude Code reads its managed policy; the same as in --temp.
+PROVIDER_FILES = {
+    'provider_env': '/run/provider-env.json',
+    'ca_file': '/run/operator-ca.pem',
+    'managed_settings': config.MANAGED_SETTINGS,
+}
 # How every session starts in the container, so it gets them: podman exec here, and sshd's ForceCommand.
 ENTER = ['/opt/venv/bin/python', '-I', '/opt/agent-environment/codex_session.py', 'enter', '--']
 
@@ -1537,9 +1542,10 @@ def read_provider_input(path, what):
 
 
 def provider_files(profile):
-    """The profile's provider_env and ca_file, checked like --provider-env and --ca-file (regular files outside
-    Jail's own folders) and the provider file as the container will read it (session.provider_variables), so a
-    bad one is refused here rather than by every session: {container path: {'source', 'sha256'}}. The digest
+    """The profile's provider_env, ca_file and managed_settings, checked like --provider-env and --ca-file (regular
+    files outside Jail's own folders), the provider file as the container will read it (session.provider_variables)
+    and the managed settings as a JSON object, so a bad one is refused here rather than by every session:
+    {container path: {'source', 'sha256'}}. The digest
     goes into the container's settings, so changing a file's contents, like its path, replaces the container."""
     import session
 
@@ -1560,6 +1566,8 @@ def provider_files(profile):
                 session.provider_variables(data)
             except ValueError as exc:
                 raise ValueError(f'{where}: {exc}') from None
+        if key == 'managed_settings':
+            config.check_managed_settings(data, where)
         files[target] = {'source': str(p), 'sha256': hashlib.sha256(data).hexdigest()}
     return files
 
@@ -1654,6 +1662,10 @@ def ensure(
                 f'profile {profile} pins ChatGPT workspace {pinned} in {config.path()}; not {workspace_id}'
             )
         files = provider_files(profile)
+        if managed := files.get(config.MANAGED_SETTINGS):
+            config.refuse_writable_managed_settings(
+                managed['source'], project, f'profile {profile} managed_settings in {config.path()}'
+            )
         kept = previous[1] if profile == previous[2] else None  # never carry a pin over to another profile
         configured = config.allow_hosts(project)  # [projects] allow_hosts in config.toml, when the file sets them
         hosts = tuple(allow_hosts) if allow_hosts else tuple(configured) if configured is not None else previous[0]
@@ -1798,7 +1810,7 @@ def replacement_reason(info, wanted, previous, same_files=True, same_home=True):
     if wanted[1] != previous[1]:
         return 'another ChatGPT pin'
     if not same_files:
-        return "the profile's provider_env or ca_file changed"
+        return "the profile's provider_env, ca_file or managed_settings changed"
     if not same_home:
         return 'the profile home or GitHub binding changed'
     return 'its desktop bridge stopped'

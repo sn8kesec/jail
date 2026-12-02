@@ -100,7 +100,7 @@ def validate(data):
         where = f'[profiles.{name}]'
         if not PROFILE_NAME.fullmatch(name):
             fail(f'{where}: invalid profile name')
-        only(table, ('privacy', 'codex', 'network', 'github_app', 'provider_env', 'ca_file'), where)
+        only(table, ('privacy', 'codex', 'network', 'github_app', 'provider_env', 'ca_file', 'managed_settings'), where)
         privacy = table.get('privacy')
         if privacy is not None and privacy not in PRIVACY:
             fail(f'{where} privacy must be "standard" or "strict"')
@@ -121,7 +121,7 @@ def validate(data):
         if app is not None and (not isinstance(app, str) or not PROFILE_NAME.fullmatch(app)):
             fail(f'{where} github_app must be the name of an App from jail github configure --app')
         files = {}
-        for key in ('provider_env', 'ca_file'):
+        for key in ('provider_env', 'ca_file', 'managed_settings'):
             value = table.get(key)
             if value is not None:
                 if not isinstance(value, str) or not Path(os.path.expanduser(value)).is_absolute():
@@ -134,6 +134,7 @@ def validate(data):
             'github_app': app,
             'provider_env': files.get('provider_env'),
             'ca_file': files.get('ca_file'),
+            'managed_settings': files.get('managed_settings'),
         }
 
     def known(name, where):
@@ -203,12 +204,49 @@ def profile_for(project, chosen=None):
     return None, None
 
 
-UNSET = {'privacy': None, 'workspace': None, 'network': None, 'github_app': None, 'provider_env': None, 'ca_file': None}
+# Claude Code's managed-settings path on Linux. A profile's managed_settings file is mounted there read-only, so
+# the agent can't change the policy its Claude Code enforces.
+MANAGED_SETTINGS = '/etc/claude-code/managed-settings.json'
+
+
+def _strict_constant(name):
+    raise ValueError(f'{name} is not JSON')
+
+
+def check_managed_settings(data, where):
+    """Refuse a managed_settings file Claude Code couldn't read as a policy: it must be a strict JSON object
+    (Python's parser alone would accept NaN and Infinity, which Claude Code refuses)."""
+    try:
+        value = json.loads(data, parse_constant=_strict_constant)
+    except (UnicodeDecodeError, ValueError):
+        value = None
+    if not isinstance(value, dict):
+        raise ValueError(f'{where}: must be a JSON object of Claude Code settings')
+
+
+def refuse_writable_managed_settings(path, project, where):
+    """The agent must not be able to edit its own policy: refuse a managed_settings file in or around the project,
+    which the container mounts writable."""
+    from paths import overlaps
+
+    if overlaps(path, project):
+        raise ValueError(f'{where}: is inside the project, where the agent could change it; keep it outside')
+
+
+UNSET = {
+    'privacy': None,
+    'workspace': None,
+    'network': None,
+    'github_app': None,
+    'provider_env': None,
+    'ca_file': None,
+    'managed_settings': None,
+}
 
 
 def profile_settings(profile):
-    """{'privacy', 'workspace', 'network', 'github_app', 'provider_env', 'ca_file'} for a profile; None values when
-    unset or unconfigured."""
+    """{'privacy', 'workspace', 'network', 'github_app', 'provider_env', 'ca_file', 'managed_settings'} for a
+    profile; None values when unset or unconfigured."""
     config = load()
     return (config or {}).get('profiles', {}).get(profile, UNSET)
 
