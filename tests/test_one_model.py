@@ -216,6 +216,12 @@ def test_bad_managed_settings_are_refused_before_the_shared_container_starts(jai
             env.ensure(project, tmp_path / 'state', profile='w')
 
 
+@pytest.mark.parametrize('encoding', ['utf-16', 'utf-32'])
+def test_managed_settings_must_be_utf8(jail, encoding):
+    with pytest.raises(ValueError, match='must be a JSON object'):
+        jail.config.check_managed_settings('{} '.encode(encoding), 'Managed settings')
+
+
 def test_managed_settings_with_nan_are_refused(jail, temp_plan, tmp_path):
     """Python's parser accepts NaN; Claude Code refuses a managed settings file it can't parse."""
     policy = tmp_path / 'managed.json'

@@ -265,7 +265,7 @@ def check_managed_settings(data, where):
     """Refuse a managed_settings file Claude Code couldn't read as a policy: it must be a strict JSON object
     (Python's parser alone would accept NaN and Infinity, which Claude Code refuses)."""
     try:
-        value = json.loads(data, parse_constant=_strict_constant)
+        value = json.loads(data.decode('utf-8'), parse_constant=_strict_constant)
     except (UnicodeDecodeError, ValueError):
         value = None
     if not isinstance(value, dict):

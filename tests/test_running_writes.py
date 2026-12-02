@@ -93,6 +93,17 @@ def test_a_writable_folder_around_a_running_writable_mount_is_refused(jail, tree
     check(jail, [('Project', tree / 'inner')], docker)  # the same folder again
 
 
+@pytest.mark.parametrize('label', ['jail.project', 'io.jail.env-project'])
+def test_a_writable_folder_cannot_cover_another_containers_managed_policy(jail, tree, label):
+    policy = tree / 'file.txt'
+    mount = {**bind(policy, rw=False), 'Destination': '/etc/claude-code/managed-settings.json'}
+    docker = engine([mount], label)
+    with pytest.raises(ValueError, match='contains the Claude managed settings file'):
+        check(jail, [('Project', tree)], docker)
+    check(jail, [('Input', tree, False)], docker)
+    check(jail, [('Project', tree / 'inner')], docker)
+
+
 def test_read_only_and_non_bind_mounts_dont_count(jail, tree):
     check(jail, [('Project', tree / 'inner')], engine([bind(tree, rw=False)]))
     check(jail, [('Project', tree / 'inner')], engine([{'Type': 'volume', 'Source': str(tree), 'RW': True}]))

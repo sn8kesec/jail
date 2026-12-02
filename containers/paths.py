@@ -373,7 +373,7 @@ def machine_lock():
 def launch_gate(sources, engine, *, replacing=None):
     """Hold this until the new container is running (shown by `podman ps`), then close it. It refuses to mount
     anything when a running Jail container can write a folder on its way there, or, for a writable mount, when
-    the new container could write a folder on the way to a running container's writable mount.
+    the new container could write a folder on the way to a running container's writable mount or Claude policy.
 
     Podman resolves a mount's path again when it mounts it, after Jail's checks: an agent that can write a parent
     could swap it for a symlink in between, and the new container would get another folder, host-only state
@@ -386,6 +386,8 @@ def launch_gate(sources, engine, *, replacing=None):
 
     The lock (shared by every Jail launch on this host) keeps two launches from passing their checks before
     either container is running, which would put one inside the other unchecked."""
+    from config import MANAGED_SETTINGS
+
     lock = launch_lock()
     try:
         sources = [(what, Path(p), writable) for what, p, writable in sources]
@@ -393,7 +395,8 @@ def launch_gate(sources, engine, *, replacing=None):
         refuse_legacy_roots()
         running = running_containers(engine)
         refuse_legacy_containers(running)
-        for name, folder in writable_binds(info for info in running if container_name(info) != replacing):
+        others = [info for info in running if container_name(info) != replacing]
+        for name, folder in writable_binds(others):
             folder = Path(folder)
             for what, p, writable in sources:
                 if folder.exists():
@@ -412,6 +415,17 @@ def launch_gate(sources, engine, *, replacing=None):
                         f'{what} {p} contains {folder}, which the running container {name} mounts writable; this '
                         f'container could move it from under {name}. Stop {name} first, or select a folder beside it'
                     )
+        for info in others:
+            for mount in info.get('Mounts') or []:
+                source = mount.get('Source')
+                if mount.get('Type') != 'bind' or mount.get('Destination') != MANAGED_SETTINGS or not source:
+                    continue
+                for what, p, writable in sources:
+                    if writable and (p in Path(source).parents or identities(p)[0] in passed_through(source)):
+                        raise ValueError(
+                            f'{what} {p} contains the Claude managed settings file {source} used by '
+                            f'{container_name(info)}. Stop that container first, or select a folder outside the file'
+                        )
         recheck_mount_sources(sources)
     except BaseException:
         lock.close()
