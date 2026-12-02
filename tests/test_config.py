@@ -59,7 +59,7 @@ def test_a_full_file_parses(jail):
     write(SAMPLE)
     data = jail.config.load()
     assert data['resources'] == {'reserve_gib': 2, 'min_vm_cpus': 6} and data['default'] == 'personal'
-    assert data['profiles']['work'] == {'privacy': 'strict', 'workspace': PIN, 'network': None, 'github_app': None, 'provider_env': None, 'ca_file': None}
+    assert data['profiles']['work'] == {'privacy': 'strict', 'workspace': PIN, 'network': None, 'github_app': None, 'provider_env': None, 'ca_file': None, 'managed_settings': None}
     assert data['projects'] == {str((Path.home() / 'work/api').resolve()): {'profile': 'work', 'allow_hosts': None}}
 
 

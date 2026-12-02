@@ -153,6 +153,74 @@ def test_a_bad_provider_or_ca_file_is_refused_before_the_container_starts(jail, 
             env.ensure(project, tmp_path / 'state', profile='w')
 
 
+# ---- managed_settings ---------------------------------------------------------------------------------
+
+MANAGED = '/etc/claude-code/managed-settings.json'
+
+
+def test_a_profiles_managed_settings_reach_temp_runs_read_only(jail, temp_plan, tmp_path):
+    policy = tmp_path / 'managed.json'
+    policy.write_text('{"availableModels": ["model-a"]}')
+    write(f'version = 1\n[defaults]\nprofile = "w"\n[profiles.w]\nmanaged_settings = "{policy}"\n')
+    doc = temp_plan()
+    volume = next(m for m in doc['services']['agent']['volumes'] if m['target'] == MANAGED)
+    assert volume == {'type': 'bind', 'source': str(policy), 'target': MANAGED, 'read_only': True}
+
+
+def test_a_profile_without_managed_settings_mounts_none(jail, temp_plan):
+    write('version = 1\n[defaults]\nprofile = "w"\n[profiles.w]\n')
+    assert MANAGED not in mounts(temp_plan())
+
+
+@pytest.mark.parametrize('text', ['["availableModels"]', 'availableModels = 1\n', '\xff'])
+def test_managed_settings_that_are_not_a_json_object_are_refused_for_temp_runs(jail, temp_plan, tmp_path, text):
+    policy = tmp_path / 'managed.json'
+    policy.write_bytes(text.encode('latin-1'))
+    write(f'version = 1\n[defaults]\nprofile = "w"\n[profiles.w]\nmanaged_settings = "{policy}"\n')
+    with pytest.raises(ValueError, match='must be a JSON object'):
+        temp_plan()
+
+
+def test_managed_settings_inside_jails_own_folders_are_refused_for_temp_runs(jail, temp_plan):
+    policy = Path.home() / '.config/jail/managed.json'
+    policy.parent.mkdir(parents=True)
+    policy.write_text('{}')
+    write(f'version = 1\n[defaults]\nprofile = "w"\n[profiles.w]\nmanaged_settings = "{policy}"\n')
+    with pytest.raises(ValueError, match='host-only state'):
+        temp_plan()
+
+
+def test_the_shared_container_mounts_the_managed_settings_read_only(jail, monkeypatch, project, tmp_path):
+    policy = tmp_path / 'managed.json'
+    policy.write_text('{"availableModels": ["model-a"]}')
+    write(f'version = 1\n[profiles.w]\nmanaged_settings = "{policy}"\n')
+    files = jail.jail_env.provider_files('w')
+    assert {t: f['source'] for t, f in files.items()} == {MANAGED: str(policy)}
+    run, mounted_files = agent_run(jail, monkeypatch, project, files)
+    assert f'type=bind,src={policy},dst={MANAGED},ro' in run
+    assert mounted_files == files
+    policy.write_text('{"availableModels": ["model-b"]}')
+    assert jail.jail_env.provider_files('w') != files  # new contents, new digest: the container is replaced
+
+
+def test_bad_managed_settings_are_refused_before_the_shared_container_starts(jail, monkeypatch, project, tmp_path):
+    env = jail.jail_env
+    monkeypatch.setattr(env, 'start', lambda *a, **k: pytest.fail('started'))
+    (tmp_path / 'list.json').write_text('[]')
+    for value, error in (
+        (tmp_path / 'list.json', 'managed_settings .*must be a JSON object'),
+        (tmp_path / 'missing.json', 'managed_settings .*is not a file'),
+    ):
+        write(f'version = 1\n[profiles.w]\nmanaged_settings = "{value}"\n')
+        with pytest.raises(ValueError, match=error):
+            env.ensure(project, tmp_path / 'state', profile='w')
+
+
+def test_the_image_has_the_managed_settings_folder():
+    """The root file system is read-only, so the mount point's folder comes from the image."""
+    assert '/etc/claude-code' in (ROOT / 'containers/Containerfile').read_text()
+
+
 IDLE, BUSY = 'PID COMMAND\n1 sshd\n', 'PID COMMAND\n1 sshd\n27 claude\n'
 
 
@@ -179,7 +247,7 @@ def test_a_changed_provider_or_ca_file_replaces_the_container_like_any_profile_c
     shared(BUSY, profile='w')
     assert shared.events == []
     ca.write_text('-----BEGIN CERTIFICATE-----\nchanged\n')
-    with pytest.raises(ValueError, match="provider_env or ca_file changed.*--restart"):
+    with pytest.raises(ValueError, match="provider_env, ca_file or managed_settings changed.*--restart"):
         shared(BUSY, profile='w')
     assert shared.events == []
     shared(BUSY, profile='w', restart=True)

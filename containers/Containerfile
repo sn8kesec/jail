@@ -21,7 +21,7 @@ RUN python3 -m venv /opt/venv
 ENV PATH=/opt/venv/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 COPY containers/requirements.lock /tmp/requirements.lock
 RUN pip install --no-cache-dir --require-hashes -r /tmp/requirements.lock
-RUN useradd -m -u 1001 agent && mkdir -p /opt/agent-environment /workspace /project /scratch /inputs /run/secrets /etc/codex \
+RUN useradd -m -u 1001 agent && mkdir -p /opt/agent-environment /workspace /project /scratch /inputs /run/secrets /etc/codex /etc/claude-code \
     && chown 1001:1001 /workspace /project /scratch
 COPY containers/ /opt/agent-environment/
 COPY statusline/ /opt/jail-statusline/

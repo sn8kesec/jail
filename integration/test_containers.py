@@ -4,7 +4,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from conftest import (ALLOWED_HOST, ALLOWED_PATH, DENIED_HOST, REVOCATION_HOST, REVOCATION_PORT, host_ip, in_jail,
+from conftest import (ALLOWED_HOST, ALLOWED_PATH, DENIED_HOST, IT_MANAGED_SETTINGS, REVOCATION_HOST, REVOCATION_PORT,
+                      host_ip, in_jail,
                       in_plain_container, inspect, names, parse_probe, run, snapshot, ssh_options, volumes, wait_until)
 
 ZERO = '0000000000000000'
@@ -198,8 +199,12 @@ def test_a_profiles_provider_variables_and_ca_reach_shared_container_sessions(pr
     listing = run('sftp', *ssh_options(project), '-b', '-', agent, input='ls /workspace\n', timeout=120, check=True)
     assert 'README.md' in listing.stdout, listing.stdout
     mounts = {m['Destination']: m for m in inspect(agent)['Mounts']}
-    for target in ('/run/provider-env.json', '/run/operator-ca.pem'):
+    managed = '/etc/claude-code/managed-settings.json'
+    for target in ('/run/provider-env.json', '/run/operator-ca.pem', managed):
         assert target in mounts and not mounts[target].get('RW', True), mounts.get(target)
+    # Claude Code reads its managed policy there; the agent can read it and can't change it.
+    assert run('podman', 'exec', agent, 'cat', managed, check=True).stdout == IT_MANAGED_SETTINGS
+    assert run('podman', 'exec', agent, 'sh', '-c', f': > {managed}').returncode != 0
 
 
 def test_desktop_sessions_run_nothing_from_the_profile_home_first(started):
