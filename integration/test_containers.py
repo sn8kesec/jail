@@ -229,7 +229,7 @@ def test_a_profiles_provider_variables_and_ca_reach_shared_container_sessions(pr
     assert run('podman', 'exec', agent, 'cat', managed, check=True).stdout == IT_MANAGED_SETTINGS
     assert run('podman', 'exec', agent, 'sh', '-c', f': > {managed}').returncode != 0
     # A --temp container on the same profile mounts it the same way.
-    temp = run('jail', 'exec', str(project), '--temp', '--', 'sh', '-c', f'cat {managed} && ! : > {managed}',
+    temp = run('jail', 'exec', str(project), '--temp', '--', 'sh', '-c', f'cat {managed} && ! ( : > {managed} )',
                timeout=600, check=True)
     assert IT_MANAGED_SETTINGS in temp.stdout, temp.stdout
 
