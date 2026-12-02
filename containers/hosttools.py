@@ -23,11 +23,13 @@ def select(project):
 
 
 def registered():
-    """The projects Jail has a record of: in config.toml, started before, or open in a --temp session."""
+    """The projects Jail has a record of: in config.toml, started before, or open in a --temp session. Worktrees that
+    a project mounts, or once did, count too."""
     import config
     from paths import data_dir, state_root
+    from worktrees import agent_written
 
-    found = set()
+    found = set(agent_written(state_root()))
     # A typo in config.toml must not keep jail stop from stopping a container.
     with contextlib.suppress(ValueError, OSError):
         found.update(Path(p) for p in (config.load() or {'projects': {}})['projects'])

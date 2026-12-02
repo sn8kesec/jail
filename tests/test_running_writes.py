@@ -93,6 +93,17 @@ def test_a_writable_folder_around_a_running_writable_mount_is_refused(jail, tree
     check(jail, [('Project', tree / 'inner')], docker)  # the same folder again
 
 
+@pytest.mark.parametrize('label', ['jail.project', 'io.jail.env-project'])
+def test_a_writable_folder_cannot_cover_another_containers_managed_policy(jail, tree, label):
+    policy = tree / 'file.txt'
+    mount = {**bind(policy, rw=False), 'Destination': '/etc/claude-code/managed-settings.json'}
+    docker = engine([mount], label)
+    with pytest.raises(ValueError, match='contains the Claude managed settings file'):
+        check(jail, [('Project', tree)], docker)
+    check(jail, [('Input', tree, False)], docker)
+    check(jail, [('Project', tree / 'inner')], docker)
+
+
 def test_read_only_and_non_bind_mounts_dont_count(jail, tree):
     check(jail, [('Project', tree / 'inner')], engine([bind(tree, rw=False)]))
     check(jail, [('Project', tree / 'inner')], engine([{'Type': 'volume', 'Source': str(tree), 'RW': True}]))
@@ -130,24 +141,42 @@ def test_a_failed_inspect_fails_closed_unless_the_container_is_gone(jail, tree):
     check(jail, [('Project', tree / 'inner')], engine([bind(tree)], inspect_fails=1, gone=True))  # it stopped
 
 
-def test_launches_are_serialized_from_the_check_until_the_container_runs(jail, tree):
+def test_launches_are_serialized_from_the_check_until_the_container_runs(jail, tree, monkeypatch):
     """Two launches that both pass their checks before either container runs would put one inside the
     other unchecked. The gate holds one host-wide lock until the caller closes it."""
+    import fcntl
     import threading
 
     gate = jail.paths.launch_gate([('Project', tree, True)], backed(engine([])))
-    entered = threading.Event()
+    entered, blocked = threading.Event(), threading.Event()
+    real_flock = jail.paths.fcntl.flock
+
+    def probe_flock(file, flags):
+        if threading.current_thread() is not threading.main_thread() and flags == fcntl.LOCK_EX:
+            try:
+                return real_flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                blocked.set()
+        return real_flock(file, flags)
+
+    monkeypatch.setattr(jail.paths.fcntl, 'flock', probe_flock)
 
     def second():
-        jail.paths.launch_gate([('Project', tree / 'inner', True)], backed(engine([]))).close()
-        entered.set()
+        try:
+            jail.paths.launch_gate([('Project', tree / 'inner', True)], backed(engine([]))).close()
+            entered.set()
+        finally:
+            blocked.set()
 
-    thread = threading.Thread(target=second)
-    thread.start()
-    assert not entered.wait(0.5), 'a second launch checked while the first was still starting'
-    gate.close()
+    thread = threading.Thread(target=second, daemon=True)
+    try:
+        thread.start()
+        assert blocked.wait(5), 'the second launch neither blocked on launch_lock nor finished'
+        assert not entered.is_set(), 'a second launch checked while the first was still starting'
+    finally:
+        gate.close()
     assert entered.wait(5), 'the second launch never went ahead'
-    thread.join()
+    thread.join(5)
 
 
 def test_temp_holds_the_gate_until_its_container_runs(jail, tree, monkeypatch):

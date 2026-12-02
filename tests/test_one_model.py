@@ -216,6 +216,12 @@ def test_bad_managed_settings_are_refused_before_the_shared_container_starts(jai
             env.ensure(project, tmp_path / 'state', profile='w')
 
 
+@pytest.mark.parametrize('encoding', ['utf-16', 'utf-32'])
+def test_managed_settings_must_be_utf8(jail, encoding):
+    with pytest.raises(ValueError, match='must be a JSON object'):
+        jail.config.check_managed_settings('{} '.encode(encoding), 'Managed settings')
+
+
 def test_managed_settings_with_nan_are_refused(jail, temp_plan, tmp_path):
     """Python's parser accepts NaN; Claude Code refuses a managed settings file it can't parse."""
     policy = tmp_path / 'managed.json'
@@ -868,6 +874,7 @@ def test_a_login_on_a_fresh_install_creates_its_state_folder(jail, monkeypatch, 
     env = jail.jail_env
     seen = {}
     monkeypatch.setattr(env, 'ensure', lambda p, state, *a, **k: seen.setdefault('exists', Path(state).is_dir()))
+    monkeypatch.setattr(env, 'inspect', lambda name: None)
     monkeypatch.setattr(env.subprocess, 'call', lambda *a, **k: 0)
     monkeypatch.setattr(env, 'login_command', lambda *a: ['true'])
     assert env.login(project, Path.home() / 'fresh/env-projects') == 0 and seen['exists']

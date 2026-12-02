@@ -3,7 +3,8 @@
 The policy lives in a directory mounted read-only (/run/relay-policy/policy.json) so that the host's atomic
 replacement is seen here: a bind-mounted single file would keep its old inode. It is re-read whenever it
 changes; a malformed policy denies everything. Denials are written to stderr as one JSON line with only host,
-port and reason, for `jail net blocked`.
+port and reason, for `jail net blocked`. In open mode the relay also logs each tunnel it allows, for `jail net
+log`, in a host folder mounted for it alone.
 """
 
 import ipaddress
@@ -13,9 +14,11 @@ import re
 import select
 import socket
 import socketserver
+import stat
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 
 POLICY_PATH = Path('/run/relay-policy/policy.json')
@@ -26,41 +29,107 @@ PRIVATE = tuple(ipaddress.ip_network(cidr) for cidr in ('10.0.0.0/8', '172.16.0.
 # Deprecated 6to4 relay anycast, 6bone, and documentation ranges vary across Python releases.
 SPECIAL = tuple(ipaddress.ip_network(cidr) for cidr in ('192.88.99.0/24', '3ffe::/16', '3fff::/20'))
 IDLE = 600  # seconds a tunnel may carry nothing, or a peer read nothing, before it's closed
-_cache = {'key': None, 'rules': {}}
+LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
+LOG_BYTES = 5 * 1024 * 1024  # each relay keeps this much in its log and the same again in one older file
+_cache = {'key': None, 'policy': None}
 _lock = threading.Lock()
 
 
-def destinations():
-    """{(host, port): (private, expires)} for the current policy; raises ValueError if it can't be trusted."""
+def parse(data):
+    """(mode, {(name, port): (private, expires)}, {denied (name, port)}) of a compiled policy. A name is a host, or
+    *.SUFFIX for a suffix and every subdomain of it."""
+    if data['schema'] != 4 or data['mode'] not in ('relay', 'open'):
+        raise ValueError('unknown policy')
+    for rows in (data['destinations'], data['denies']):
+        # A list that is anything else must not read as an empty one: a deny would be gone.
+        if not isinstance(rows, list) or not all(
+            isinstance(r, dict) and type(r['port']) is int and type(r.get('private', False)) is bool for r in rows
+        ):
+            raise ValueError('malformed policy')
+    rules = {
+        (row_name(r), r['port']): (bool(r.get('private')) and 'host' in r, r.get('expires'))
+        for r in data['destinations']
+    }
+    return data['mode'], rules, {(row_name(r), r['port']) for r in data['denies']}
+
+
+def row_name(row):
+    if ('host' in row) == ('suffix' in row):
+        raise ValueError('unknown row')
+    name = row['host'] if 'host' in row else row['suffix']
+    if not isinstance(name, str):
+        raise ValueError('not a name')
+    if 'host' in row:
+        if '*' in name:
+            raise ValueError('not a host')
+        return name
+    if not public_name(name):
+        raise ValueError('not a suffix')
+    return '*.' + name
+
+
+def matching(host):
+    """The host, then every suffix rule that would decide it: whole labels only, and never a top-level domain."""
+    labels = host.split('.')
+    return [host, *('*.' + '.'.join(labels[i:]) for i in range(len(labels) - 1))]
+
+
+def current_policy():
+    """The current policy, as parse returns it; raises ValueError if it can't be trusted."""
     path = POLICY_PATH
     try:
         info = path.stat()
         key = (info.st_ino, info.st_mtime_ns, info.st_size)
         with _lock:
             if _cache['key'] != key:
-                rows = json.loads(path.read_text())['destinations']
-                _cache['rules'] = {
-                    (str(r['host']), int(r['port'])): (bool(r.get('private')), r.get('expires')) for r in rows
-                }
+                _cache['policy'] = parse(json.loads(path.read_text()))
                 _cache['key'] = key
-            return _cache['rules']
+            return _cache['policy']
     except (OSError, ValueError, KeyError, TypeError) as exc:
         with _lock:
             _cache['key'] = None
         raise ValueError('policy unavailable') from exc
 
 
+def public_name(host):
+    """The names policy.host_port accepts; in open mode no compiled list has checked them already. No top-level
+    domain starts with a digit, and a name whose last label does can be an IP address in another spelling."""
+    labels = host.split('.')
+    return (
+        len(host) <= 253
+        and len(labels) >= 2
+        and all(LABEL.fullmatch(label) for label in labels)
+        and not labels[-1][0].isdigit()
+    )
+
+
+def decide(host, port, now=None):
+    """(whether private addresses are allowed, None) for an allowed destination, else (None, the reason). A deny
+    comes before every way a destination can be allowed."""
+    mode, rules, denies = current_policy()
+    # Only a well-formed name has subdomain rules, so nothing long or odd is taken apart; an exact rule needs no form.
+    names = matching(host) if public_name(host) else [host]
+    if any((name, port) in denies for name in names):
+        return None, 'destination denied'
+    for name in names:
+        if (name, port) not in rules:
+            continue
+        private, expires = rules[name, port]
+        try:
+            if expires is None or (time.time() if now is None else now) < float(expires):
+                return private, None
+        except (TypeError, ValueError) as exc:
+            raise ValueError('policy unavailable') from exc
+    if mode == 'open':
+        if not public_name(host):
+            return None, 'not a public hostname'
+        if port == 443:
+            return False, None
+    return None, 'destination denied'
+
+
 def live_rule(host, port, now=None):
-    rule = destinations().get((host, port))
-    if rule is None:
-        return None
-    private, expires = rule
-    try:
-        if expires is None or (time.time() if now is None else now) < float(expires):
-            return private
-    except (TypeError, ValueError) as exc:
-        raise ValueError('policy unavailable') from exc
-    return None
+    return decide(host, port, now)[0]
 
 
 def allowed(host, port, now=None):
@@ -73,6 +142,41 @@ def record(host, port, reason):
         json.dumps({'event': 'deny', 'host': host, 'port': port, 'reason': reason, 'time': int(time.time())}) + '\n'
     )
     sys.stderr.flush()
+
+
+class ConnectionLog:
+    """Allowed tunnels, as metadata only: an ID, when, which host and port, and at the end how many bytes went each way.
+    Two files of LOG_BYTES at most. A tunnel is written when it opens as well, so one that is still open when the
+    relay is stopped is on record. A log that can't be written is reported and never stops traffic."""
+
+    def __init__(self, path, limit=LOG_BYTES):
+        self.path, self.limit, self.lock = Path(path), limit, threading.Lock()
+
+    def open(self):
+        fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            raise OSError('not a regular file')
+        return fd, info.st_size
+
+    def write(self, event, tunnel, host, port, **counts):
+        try:
+            with self.lock:
+                row = {'event': event, 'tunnel': tunnel, 'time': int(time.time()), 'host': host, 'port': port, **counts}
+                line = (json.dumps(row) + '\n').encode()
+                fd, size = self.open()
+                if size and size + len(line) > self.limit:
+                    os.close(fd)
+                    os.replace(self.path, self.path.with_name(self.path.name + '.1'))
+                    fd, _ = self.open()
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+        except OSError as exc:
+            sys.stderr.write(json.dumps({'event': 'log failed', 'error': str(exc)}) + '\n')
+            sys.stderr.flush()
 
 
 def address_denial(address, private):
@@ -108,9 +212,9 @@ def permitted(host, port, address):
 
 
 def resolve(host, port):
-    rule = live_rule(host, port)
-    if rule is None:
-        raise ValueError('destination denied')
+    rule, refused = decide(host, port)
+    if refused:
+        raise ValueError(refused)
     try:
         results = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
@@ -184,8 +288,7 @@ def client_hello(sock, host, deadline=None):
 
 
 class Relay(socketserver.BaseRequestHandler):
-    @staticmethod
-    def deliver(target, data, host, port, address):
+    def deliver(self, target, data, host, port, address):
         """Send all of data, checking the policy at least once a second while the peer isn't reading. False when
         the destination was revoked meanwhile, or the peer read nothing for IDLE seconds."""
         view = memoryview(data)
@@ -200,15 +303,22 @@ class Relay(socketserver.BaseRequestHandler):
                     return False
                 continue
             try:
-                view = view[target.send(view) :]
+                sent = target.send(view)
             except BlockingIOError:
                 continue
+            view = view[sent:]
+            if target is self.request:
+                self.bytes_in += sent
+            else:
+                self.bytes_out += sent
             stalled = time.monotonic()
         return True
 
     def handle(self):
         upstream = None
         acknowledged = False
+        tunnel = None
+        self.bytes_in = self.bytes_out = 0
         try:
             self.request.settimeout(5)
             header = b""
@@ -261,6 +371,9 @@ class Relay(socketserver.BaseRequestHandler):
             if not permitted(host, port, address):
                 record(host, port, 'revoked')
                 return
+            if self.server.log:
+                tunnel = uuid.uuid4().hex[:12]
+                self.server.log.write('open', tunnel, host, port)
             # Non-blocking from here on: a send to a peer that stops reading waits in select(), which wakes at
             # least once a second, never in sendall() for the whole socket timeout.
             self.request.setblocking(False)
@@ -301,6 +414,8 @@ class Relay(socketserver.BaseRequestHandler):
         finally:
             if upstream:
                 upstream.close()
+            if tunnel:
+                self.server.log.write('close', tunnel, host, port, bytes_in=self.bytes_in, bytes_out=self.bytes_out)
 
 
 class Server(socketserver.ThreadingTCPServer):
@@ -309,7 +424,8 @@ class Server(socketserver.ThreadingTCPServer):
     request_queue_size = 128
     max_handlers = 128
 
-    def __init__(self, *args, clients=(), **kwargs):
+    def __init__(self, *args, clients=(), log=None, **kwargs):
+        self.log = log
         self.slots = threading.BoundedSemaphore(self.max_handlers)
         self.clients = frozenset(clients)
         super().__init__(*args, **kwargs)
@@ -340,5 +456,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="The allowlist relay for one Jail agent container.")
     parser.add_argument("--client", required=True, type=ipaddress.ip_address, help="the agent container's address")
-    with Server(("0.0.0.0", 3128), Relay, clients={str(parser.parse_args().client)}) as server:
+    parser.add_argument("--log", type=ConnectionLog, help="the file allowed tunnels are logged to (open mode)")
+    args = parser.parse_args()
+    with Server(("0.0.0.0", 3128), Relay, clients={str(args.client)}, log=args.log) as server:
         server.serve_forever()

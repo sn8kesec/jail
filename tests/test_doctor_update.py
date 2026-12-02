@@ -2,7 +2,9 @@
 runtime readiness from pending sign-ins and checks that don't apply."""
 import importlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -30,20 +32,45 @@ def git(path, *words):
     return subprocess.run(['git', '-C', str(path), *words], capture_output=True, text=True, check=True).stdout.strip()
 
 
+@pytest.fixture(scope='module')
+def checkout_template(tmp_path_factory):
+    """Pre-built bare upstream and initial checkout templates copied per test."""
+    base = tmp_path_factory.mktemp('doctor-update-git')
+    git_home = base / 'git-home'
+    git_home.mkdir()
+    env = {
+        **os.environ,
+        'HOME': str(git_home),
+        'XDG_CONFIG_HOME': str(git_home / '.config'),
+        'GIT_CONFIG_GLOBAL': '/dev/null',
+        'GIT_AUTHOR_NAME': 't',
+        'GIT_AUTHOR_EMAIL': 't@e',
+        'GIT_COMMITTER_NAME': 't',
+        'GIT_COMMITTER_EMAIL': 't@e',
+    }
+    upstream = base / 'upstream.git'
+    subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(upstream)], check=True, env=env)
+    work = base / 'jail'
+    subprocess.run(['git', 'clone', '-q', str(upstream), str(work)], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(work), 'checkout', '-q', '-b', 'main'], check=True, capture_output=True, env=env)
+    (work / 'README.md').write_text('one\n')
+    subprocess.run(['git', '-C', str(work), 'add', '.'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(work), 'commit', '-q', '-m', 'one'], check=True, capture_output=True, env=env)
+    subprocess.run(['git', '-C', str(work), 'push', '-q', '-u', 'origin', 'main'], check=True, capture_output=True, env=env)
+    return upstream, work
+
+
 @pytest.fixture
-def checkout(tmp_path, monkeypatch):
+def checkout(tmp_path, monkeypatch, checkout_template):
     """A checkout of a bare upstream, with one commit; returns (checkout, upstream)."""
     for k, v in (('GIT_AUTHOR_NAME', 't'), ('GIT_AUTHOR_EMAIL', 't@e'), ('GIT_COMMITTER_NAME', 't'), ('GIT_COMMITTER_EMAIL', 't@e')):
         monkeypatch.setenv(k, v)
+    upstream_tmpl, work_tmpl = checkout_template
     upstream = tmp_path / 'upstream.git'
-    subprocess.run(['git', 'init', '-q', '--bare', '-b', 'main', str(upstream)], check=True)
     work = tmp_path / 'jail'
-    subprocess.run(['git', 'clone', '-q', str(upstream), str(work)], check=True, capture_output=True)
-    git(work, 'checkout', '-q', '-b', 'main')
-    (work / 'README.md').write_text('one\n')
-    git(work, 'add', '.')
-    git(work, 'commit', '-q', '-m', 'one')
-    git(work, 'push', '-q', '-u', 'origin', 'main')
+    shutil.copytree(upstream_tmpl, upstream, symlinks=True)
+    shutil.copytree(work_tmpl, work, symlinks=True)
+    git(work, 'remote', 'set-url', 'origin', str(upstream))
     return work, upstream
 
 

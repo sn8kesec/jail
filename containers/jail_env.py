@@ -11,9 +11,10 @@ Host-only; never mounts host auth or Docker socket, and never copies host creden
 from __future__ import annotations
 import argparse
 import contextlib
+from contextvars import ContextVar
 import fcntl
 import hashlib
-from functools import cache
+from functools import cache, wraps
 import json
 import os
 from pathlib import Path
@@ -29,9 +30,13 @@ import time
 import tomllib
 import uuid
 
+import acp
 import config
+import images
 import hosttools
-from install import controller_dir, current_name, image_for, installed
+import ssh_alias
+import worktrees
+from install import controller_dir, current_name, image_for, installed, refuse_other_target
 from launcher import CODEX_LABEL, engine, engine_basic, limit_args, project_target
 from paths import (
     checked_workspace,
@@ -84,6 +89,7 @@ from profiles import (
     write_managed,
     write_profile,
 )
+from session import HARNESSES, TITLES
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE = Path.home() / '.local/share/jail/env-projects'
@@ -99,7 +105,12 @@ SESSION_ENV = {
     'https_proxy': 'http://agent-proxy:3128',
     'NO_PROXY': 'localhost,127.0.0.1',
     'JAIL': '1',
+    # A worktree that isn't mounted looks deleted in here: git gc must not drop its record. This comes after every
+    # config file. GIT_CONFIG_KEY_0 would say the same, but a tool that filters variables named KEY would leave
+    # GIT_CONFIG_COUNT alone, and Git then refuses to run.
+    'GIT_CONFIG_PARAMETERS': "'gc.worktreePruneExpire'='never'",
 }
+PROXY_ENV = ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY')
 # Containers started by older jail-env code are replaced on the next start or connection. profiles.py was
 # part of jail_env.py, so it counts too.
 VERSION_LABEL = 'io.jail.env-version'
@@ -119,6 +130,7 @@ DESKTOP_RUN = 'type=tmpfs,destination=/home/agent/.claude/remote/run,tmpfs-mode=
 MOUNTED_HOME = 'mounted-home.json'
 PENDING_HOME = 'pending-home.json'
 BROKER_BINDING_LABEL = 'io.jail.github-binding'
+MODE_LABEL = 'io.jail.network-mode'
 # A profile's provider_env and ca_file (config.toml), mounted read-only where session.py reads them, and its
 # managed_settings where Claude Code reads its managed policy; the same as in --temp.
 PROVIDER_FILES = {
@@ -135,6 +147,84 @@ def controller_image():
     # Look up the snapshot's record only when a command needs its image.
     # An installed copy runs only its recorded image; JAIL_ENV_IMAGE is for a checkout.
     return (not installed(ROOT) and os.environ.get('JAIL_ENV_IMAGE')) or image_for('env', ROOT)
+
+
+# The image choice of the launch in progress (chosen_image), and one jail image use is trying out.
+_CHOSEN, _FORCED = ContextVar('chosen', default=None), ContextVar('forced', default=None)
+
+
+def agent_image():
+    """The image the project's own container runs. The relay, broker and SSH bridge always run the bundled one."""
+    chosen = _CHOSEN.get()
+    return chosen['image'] if chosen else controller_image()
+
+
+@contextlib.contextmanager
+def forced_image(record):
+    token = _FORCED.set(record)
+    try:
+        yield
+    finally:
+        _FORCED.reset(token)
+
+
+def chosen_image(launch):
+    """Run a launch on the project's image choice, read and saved under the project lock."""
+
+    @wraps(launch)
+    def run(project, state, allow_hosts=None, workspace_id=None, profile=None, *args, **kwargs):
+        validate_state_root()
+        with project_lock(project):
+            base = Path(state) / names(project)[0]
+            forced = _FORCED.get()
+            try:
+                chosen = forced or images.choose(
+                    project,
+                    base,
+                    config.profile_for(project, profile)[0] or 'default',
+                    controller_image(),
+                    started=started_before(Path(state), names(project)[0]),
+                    ready=ensure_engine,
+                )
+            except ValueError:
+                narrow_refused(project, state, profile)
+                raise
+            if not forced and chosen['target'] != 'env':
+                images.save(base, chosen)  # first, so an interrupted first start can't come back as another image
+            token = _CHOSEN.set(chosen)
+            try:
+                result = launch(project, state, allow_hosts, workspace_id, profile, *args, **kwargs)
+            finally:
+                _CHOSEN.reset(token)
+            images.save(base, chosen)
+            return result
+
+    return run
+
+
+def narrow_refused(project, state, profile):
+    """Narrow the relay of a running container whose saved image stops the launch before ensure decides anything."""
+    last = saved(project, state)
+    profile = config.profile_for(project, profile)[0] or (last or ((), None, 'default'))[2]
+    if config.network_strict(profile):
+        info = inspect(names(project)[1])
+        if info and info['State']['Running'] and started_under(info, project, state):
+            import network as network_rules
+
+            network_rules.refresh_policy(project)
+
+
+def started_before(state, tag):
+    """Whether the project finished a start before its image choice was ever saved. A start that is still trying an
+    image, or was killed before saving it, doesn't count: its home record says so ('new'), or is still pending."""
+    mounted = read_home_record(state, tag)
+    if mounted:
+        return not mounted.get('new')
+    try:
+        saved_policy_session(state, tag)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def quote(value):
@@ -176,24 +266,28 @@ def destinations(apps, allow_hosts=()):
         policy.host_port(h)
     default, table = policy.presets()
     rows = [
-        (d['host'], int(d.get('port', 443)))
+        (policy.name(d), int(d.get('port', 443)))
         for name in default
         if name != 'anthropic' or 'claude' in apps
         for d in table[name]['destinations']
     ]
     rows += [policy.host_port(h) for h in allow_hosts]
-    return {'destinations': [{'host': h, 'port': p, 'private': False} for h, p in dict.fromkeys(rows)]}
+    return {'destinations': [{**policy.named(h), 'port': p, 'private': False} for h, p in dict.fromkeys(rows)]}
 
 
-def publish_policy(project, state, allow_hosts=(), profile=None):
-    """Compile the project's policy into the relay's directory: host-only state, mounted into the relay alone."""
+def publish_policy(project, state, allow_hosts=(), profile=None, mode='relay', schema=4, strict=False, kept=None):
+    """Compile the project's policy into the relay's directory: host-only state, mounted into the relay alone.
+    Mode none has no relay, so none is left behind for one to read."""
     import policy
 
     relay = state / names(project)[0] / 'relay'
     if relay.is_symlink():
         raise ValueError('Relay policy directory must not be a symlink')
     relay.mkdir(parents=True, exist_ok=True, mode=0o700)
-    policy.publish(relay, project, allow_hosts, profile)
+    if mode == 'none':
+        policy.withdraw(relay, project)
+        return relay
+    policy.publish(relay, project, allow_hosts, profile, mode=mode, schema=schema, strict=strict, kept=kept)
     return relay
 
 
@@ -210,7 +304,9 @@ def login_command(project, state):
         '-L',
         f'{LOGIN_PORT}:127.0.0.1:{LOGIN_PORT}',
         name,
-        'cd /workspace && exec codex login',
+        # Checked where the sign-in runs: a restart may have replaced the container since Jail checked it.
+        'test -n "${HTTPS_PROXY:-}" || { echo "jail: this container has no network, so no sign-in" >&2; exit 1; }; '
+        f'cd {shlex.quote(opened_at(project))} && exec codex login',
     ]
 
 
@@ -373,6 +469,11 @@ def matches_home_mount(info, record):
     return bool(len(sources) == 1 and sources[0] and current_state_bind(sources[0], Path(record['home'])))
 
 
+def next_profile(project, state, profile=None):
+    """The profile the project's next start uses."""
+    return config.profile_for(project, profile)[0] or (saved(project, state) or ((), None, 'default'))[2]
+
+
 def project_home(project, state, profile):
     record = settled_home(state, names(project)[0])
     return Path(record['home']) if record and record['profile'] == profile else home_dir(state, profile)
@@ -421,10 +522,17 @@ def recover_pending_home(project, state):
                     profile = record['profile']
                     with teardown_step(errors, f'Could not restore Claude privacy for profile {profile}'):
                         claude = 'claude' in profile_remote(state, profile, home, ignore_pending=tag)
-                        configure_claude(home, claude, config.strict_privacy(profile))
+                        claude_settings(home, profile, claude)
             if errors:
                 raise ValueError('\n'.join(errors))
             (state / tag / PENDING_HOME).unlink()
+
+
+def claude_settings(home, profile, remote, mode=None):
+    """Jail's Claude settings for the profile; what configure_claude had to leave. mode: the one the home's container
+    was admitted in, where the caller has one; the profile may say another by now."""
+    relay = (mode or config.network_mode(profile)) != 'none'
+    return configure_claude(home, remote, config.strict_privacy(profile), relay)
 
 
 @contextlib.contextmanager
@@ -483,7 +591,7 @@ def start_remote(project, tools):
         )
         if result.returncode:
             failed.add(tool)
-            say(f'{NAMES[tool]} Remote Control did not start: ' + (result.stderr or result.stdout).strip()[-500:])
+            say(f'{TITLES[tool]} Remote Control did not start: ' + (result.stderr or result.stdout).strip()[-500:])
     return failed
 
 
@@ -499,7 +607,7 @@ def teardown_step(errors, label):
 def stop_remote(container, tools):
     errors = []
     for tool in tools:
-        with teardown_step(errors, f'Could not confirm {NAMES[tool]} Remote Control stopped'):
+        with teardown_step(errors, f'Could not confirm {TITLES[tool]} Remote Control stopped'):
             result = backend().exec(container, *REMOTE_STOP[tool], check=False, timeout=75)
             if result.returncode:
                 raise ValueError((result.stderr or result.stdout or 'stop failed').strip()[-500:])
@@ -545,7 +653,7 @@ def remote_off(project, state, tools, profile=None, *, confirm_original_engine=F
                     with teardown_step(errors, 'Could not restore Claude privacy settings'):
                         if home.is_dir():
                             claude = 'claude' in profile_remote(state, owner, home)
-                            configure_claude(home, claude, config.strict_privacy(owner))
+                            claude_settings(home, owner, claude)
     for error in errors:
         say(error)
     if not errors:
@@ -578,24 +686,34 @@ def remote_privacy_homes(project, state, live, profile):
 
 @engine_operation()
 def remote_control(
-    project, state, action, tools=REMOTE_TOOLS, profile=None, *, confirm_original_engine=False, project_identity=None
+    project,
+    state,
+    action,
+    tools=REMOTE_TOOLS,
+    profile=None,
+    *,
+    confirm_original_engine=False,
+    project_identity=None,
+    network=None,
 ):
     """Change the switch and process under the same project lock as startup."""
     with project_lock(project):
         if action == 'off':
             return remote_off(project, state, tools, profile, confirm_original_engine=confirm_original_engine)
-        last = (saved(project, state) or ((), None, 'default'))[2]
-        profile = profile or config.profile_for(project)[0] or last
+        profile = next_profile(project, state, profile)
+        refuse_offline(profile, 'Remote Control needs one')
+        note_unqualified(profile)
+        # Use the chosen profile even if the project's configured mapping has changed.
+        ensure(project, state, profile=profile, check=True, project_identity=project_identity, network=network)
+        info = inspect(names(project)[1])
+        refuse_offline(profile, 'Remote Control needs one', info)
         with remote_lock(state):
             current = remote_tools(state, project)
             wanted = tuple(t for t in REMOTE_TOOLS if t in current or t in tools)
             set_remote(state, project, wanted)
-        # Use the chosen profile even if the project's configured mapping has changed.
-        ensure(project, state, profile=profile, check=True, project_identity=project_identity)
-        with remote_lock(state):
             home = project_home(project, state, profile)
             claude = 'claude' in profile_remote(state, profile, home)
-            configure_claude(home, claude, config.strict_privacy(profile))
+            claude_settings(home, profile, claude, container_mode(info))
         failed = start_remote(project, [t for t in wanted if t in tools])
     if 'claude' in tools and 'claude' not in failed:
         say(
@@ -617,6 +735,55 @@ def apps_enabled(project, state):
     return (state / names(project)[0] / 'ssh_config').is_file()
 
 
+def ssh_entry(project, state):
+    """(SSH name to pick in an app, what keeps Jail from calling it usable). The name is the readable alias, else
+    jail-env-<id>, and None when SSH reaches neither. Where Jail can't tell, the name is jail-env-<id>."""
+    tag, name = names(project)[:2]
+    if not apps_enabled(project, state):
+        return name, None
+    entries = [(name, state / tag / 'ssh_config')]
+    with contextlib.suppress(OSError, ValueError):  # jail doctor says what is wrong with the records
+        if alias := ssh_alias.published(state, tag):
+            entries.insert(0, (alias, ssh_alias.folder(state) / 'ssh_config'))
+    for host, entry in entries:
+        usable, why = ssh_alias.reach(state, host, entry)
+        if usable:
+            return host, None
+    return (name if usable is None else None), why
+
+
+def app_alias(project, state):
+    return ssh_entry(project, state)[0]
+
+
+def saved_connection(project, state):
+    """The engine connection the project's SSH entry names, or None for the engine's default."""
+    try:
+        text = saved_entry(state / names(project)[0] / 'client_config')[0]
+    except (OSError, ValueError):
+        return None
+    words = shlex.split(re.search(r'^  ProxyCommand (.+)$', text, re.MULTILINE)[1])[:-5]
+    prefixes = ('JAIL_PODMAN_CONNECTION=', 'CONTAINER_CONNECTION=')
+    return next((w.partition('=')[2] for w in words if w.startswith(prefixes)), None)
+
+
+def connection_status(apps, alias, why, running, bridge):
+    if not apps:
+        return 'off'
+    if not alias:
+        return 'SSH does not reach it; run jail doctor'
+    if why:
+        return 'unknown; Jail cannot tell whether SSH reaches it, run jail doctor'
+    if not running:
+        return 'starts on connection'
+    return 'ready' if not stopped(bridge) else 'restarts on connection'
+
+
+def container_mode(info):
+    """The network mode a container was started with, None without a container or for one from before the label."""
+    return (info.get('Config', {}).get('Labels') or {}).get(MODE_LABEL) if info else None
+
+
 def stopped(name):
     info = inspect(name)
     return info is None or not info.get('State', {}).get('Running')
@@ -625,16 +792,31 @@ def stopped(name):
 def status(project, state):
     tag, name, relay, bridge, network = names(project)
     info = inspect(name)
+    running = bool(info and info.get('State', {}).get('Running'))
+    apps = apps_enabled(project, state)
+    alias, why = ssh_entry(project, state)
     return {
         'project': str(project),
-        'alias': name,
-        'running': bool(info and info.get('State', {}).get('Running')),
+        'alias': alias,
+        'engine': backend().name,
+        'engine_connection': saved_connection(project, state),
+        'connection_status': connection_status(apps, alias, why, running, bridge),
+        'running': running,
         'container': name,
         'state': str(state / tag),
         'image': info.get('Image') if info else None,
-        'desktop_apps': apps_enabled(project, state),
+        'selected_image': images.describe(
+            project,
+            state / tag,
+            lambda: config.profile_for(project)[0] or 'default',
+            started=lambda: started_before(state, tag),
+            running=info.get('Image') if info else None,
+        ),
+        'desktop_apps': apps,
         'opens_at': opened_at(project),
         'remote_control': list(remote_tools(state, project)),
+        'network_mode': container_mode(info),
+        'worktrees': worktrees.describe(project, state / tag, info),
     }
 
 
@@ -757,6 +939,9 @@ def stop(project, state, report=True, *, confirm_original_engine=False):
     has_broker = bool(records or legacy_sidecar or legacy_staged)
     broker = name + '-github'
     containers = (name, bridge, relay, broker)
+    import policy
+
+    checked = policy.pin_engine(backend()) if policy.relay_engines(state / tag / 'relay') else None
     for item in containers:
         with teardown_step(errors, f'Could not remove {item}'):
             if inspect(item):
@@ -776,6 +961,9 @@ def stop(project, state, report=True, *, confirm_original_engine=False):
             if running_containers(backend(), name=item):
                 raise ValueError('container is still running')
             confirmed.add(item)
+    if {name, relay} <= confirmed and not offline and not (inspect(name) or inspect(relay)):
+        with teardown_step(errors, "Could not update the relay's engine record"):
+            policy.forget_engine(state / tag / 'relay', backend(), checked)
     if name in confirmed and broker in confirmed and (has_broker or pending):
         with teardown_step(errors, 'Could not clear stopped project state'):
             if has_broker:
@@ -862,35 +1050,50 @@ def forget_retired_broker_engine(project, state):
             (base / 'github' / part).unlink(missing_ok=True)
 
 
-def require_current_broker_controller():
+def require_current_controller():
     # A process may have loaded this controller before waiting on a concurrent rollback.
     if installed(ROOT) and current_name() != ROOT.name:
         raise ValueError('The installed Jail controller changed; rerun the command')
 
 
 def prepare_accounts(base):
-    for source, dest in (('/etc/passwd', 'passwd'), ('/etc/group', 'group')):
-        text = (
-            backend()
-            .run(
-                'run',
-                '--rm',
-                '--network=none',
-                '--read-only',
-                '--cap-drop=ALL',
-                '--security-opt=no-new-privileges',
-                '--entrypoint=cat',
-                controller_image(),
-                source,
-            )
-            .stdout
+    script = "import json; print(json.dumps([open('/etc/passwd').read(), open('/etc/group').read()]))"
+    text = (
+        backend()
+        .run(
+            'run',
+            '--rm',
+            '--network=none',
+            '--read-only',
+            '--cap-drop=ALL',
+            '--security-opt=no-new-privileges',
+            '--entrypoint=/opt/venv/bin/python',
+            agent_image(),
+            '-I',
+            '-c',
+            script,
         )
-        rows = [r for r in text.splitlines() if not r.startswith('agent:')]
-        rows.append(
-            f'agent:x:{os.getuid()}:{os.getgid()}::/home/agent:/bin/bash'
-            if dest == 'passwd'
-            else f'agent:x:{os.getgid()}:'
-        )
+        .stdout
+    )
+    if text.strip():
+        try:
+            pair = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise ValueError('Container returned unreadable account files') from exc
+        if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(item, str) for item in pair):
+            raise ValueError('Container returned unreadable account files')
+        sources = {'passwd': pair[0], 'group': pair[1]}
+    else:
+        sources = {'passwd': '', 'group': ''}
+    uid, gid = str(os.getuid()), str(os.getgid())
+    for dest, raw in sources.items():
+        target_id = uid if dest == 'passwd' else gid
+        rows = [
+            r
+            for r in raw.splitlines()
+            if (parts := r.split(':'))[0] != 'agent' and not (len(parts) > 2 and parts[2] == target_id)
+        ]
+        rows.append(f'agent:x:{uid}:{gid}::/home/agent:/bin/bash' if dest == 'passwd' else f'agent:x:{gid}:')
         write_managed(base / dest, '\n'.join(rows) + '\n')
 
 
@@ -957,8 +1160,10 @@ def t3_home_dir(state, profile, tag, home=None):
     return t3_home
 
 
-def publish_apps(base, state, name, project):
-    """The SSH alias the ChatGPT app lists and the entry Claude Desktop shows; kept until turned off."""
+def publish_apps(base, state, name, project, *, alias=None, moved_from=None):
+    """The SSH names the ChatGPT app and T3 Code list and the entry Claude Desktop shows; kept until turned off.
+    A new alias or a move is committed last, so a failure before that leaves the records to try again with."""
+    tag = names(project)[0]
     config = (base / 'client_config').read_text()
     if not (base / 'ssh_config').is_file() or (base / 'ssh_config').read_text() != config:
         write_managed(base / 'ssh_config', config, 0o600)
@@ -975,6 +1180,178 @@ def publish_apps(base, state, name, project):
             if cfg.exists():
                 shutil.copy2(cfg, ssh / ('config.before-agent-' + str(time.time_ns())))
             write_managed(cfg, include + '\n' + text, 0o600)
+        try:
+            if moved_from:
+                records, given = check_move(moved_from, project, state)
+            else:
+                records, given = ssh_alias.claim(state, project, tag, alias)
+            commit_aliases(state, records, needed=tag if alias or moved_from else None)
+        except (OSError, ValueError) as exc:
+            if alias or moved_from:
+                raise
+            # A start must not depend on the readable name; jail-env-<id> is already registered.
+            say(f'no readable SSH alias for {project} ({exc}); use {name}')
+        else:
+            if not given:
+                say(f'your SSH config covers, or may cover, every alias Jail would give {project}; use {name}')
+
+
+def alias_blocks(state, records):
+    """{tag: SSH entry} for every registered project's alias, from the project's own entry. An alias your own SSH
+    config names is left out, so it stays yours."""
+    blocks, owned = {}, ssh_alias.owned_by(state)
+    for tag, record in sorted(records.items()):
+        alias, path = record['alias'], state / tag / 'ssh_config'
+        if not path.exists():
+            continue
+        if place := owned(alias):
+            say(
+                f'{place} has an SSH rule that covers {alias}, or may, so Jail leaves that name alone; use jail-env-{tag}'
+            )
+            continue
+        try:
+            text, project = saved_entry(path)[:2]
+            if str(project) != record['project']:
+                raise ValueError('it belongs to another project')
+            blocks[tag] = ssh_alias.block(text, alias, tag)
+        except (OSError, ValueError) as exc:
+            say(f'left out the SSH alias {alias} ({path}: {exc}); run jail apps on in {record["project"]}')
+    return blocks
+
+
+def commit_aliases(state, records, needed=None):
+    """Publish the aliases and keep their records. Runs under host_config_lock. A new name is reserved before SSH
+    has it, and an old one is released only after SSH has lost it, so wherever this stops, no name that SSH
+    resolves is free for another project."""
+    before = ssh_alias.load(state)
+    records = ssh_alias.finished(records)
+    blocks = alias_blocks(state, records)
+    if needed and needed not in blocks:
+        raise ValueError(f'could not publish the SSH alias {records[needed]["alias"]}')
+    if records != before:
+        ssh_alias.save(state, ssh_alias.reserve(before, records))
+    try:
+        ssh_alias.write(state, blocks.values())
+        ssh_alias.save(state, records)
+    except BaseException:
+        # If this fails too, the reservation stays until the next change finishes.
+        ssh_alias.write(state, alias_blocks(state, before).values())
+        ssh_alias.save(state, before)
+        raise
+
+
+def forget_alias(project, state):
+    if apps_enabled(project, state):
+        raise ValueError('Turn the desktop apps off before forgetting the alias')
+    with host_config_lock():
+        records = ssh_alias.load(state)
+        record = records.pop(names(project)[0], None)
+        if record:
+            commit_aliases(state, records)
+    say(f'{record["alias"]} is free for another project' if record else f'{project} has no alias to forget')
+
+
+def check_move(old, project, state):
+    """(records, alias) after old's alias moves to project. Refused unless Jail's own records and the folder
+    itself say old moved there."""
+    tag = names(old)[0]
+    moved = ssh_alias.movable(state, old, tag, project, names(project)[0])
+    if link := state_path_symlink(state / tag):
+        raise ValueError(f'Jail state path must not contain symlinks: {link}')
+    if saved_entry(state / tag / 'client_config')[1] != old:
+        raise ValueError(f'The saved SSH entry in {state / tag} does not belong to {old}')
+    return moved
+
+
+def engine_on(connection):
+    """The engine on a named connection, or on its default one whatever this shell selects."""
+
+    def run(*args, capture=True, check=True, timeout=120):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ('JAIL_PODMAN_CONNECTION', 'CONTAINER_CONNECTION', 'CONTAINER_HOST')
+        }
+        command = [hosttools.find('podman'), *(['--connection', connection] if connection else []), *map(str, args)]
+        return subprocess.run(command, capture_output=capture, text=True, check=check, timeout=timeout, env=env)
+
+    return engine_mod.default_engine(runner=run)
+
+
+def selected_connection_name():
+    """The connection name engine commands use now, or None for the default one or a CONTAINER_HOST."""
+    prefix = backend().command_prefix()
+    if '--connection' in prefix:
+        return prefix[prefix.index('--connection') + 1]
+    return os.environ.get('CONTAINER_CONNECTION')
+
+
+def refuse_running_move(old, state):
+    """Refuse a move while the old folder's containers run, or may run: on the connection its SSH entry records,
+    and on the one selected now."""
+    name, relay, bridge = names(old)[1:4]
+    saved_on, selected = saved_connection(old, state), selected_connection_name()
+    switched = any(os.environ.get(k) for k in ('JAIL_PODMAN_CONNECTION', 'CONTAINER_CONNECTION', 'CONTAINER_HOST'))
+    clear = 'env -u JAIL_PODMAN_CONNECTION -u CONTAINER_CONNECTION -u CONTAINER_HOST ' if switched else ''
+    for active, where, prefix in (
+        (engine_on(saved_on), saved_on or "Podman's default connection", '' if saved_on else clear),
+        (backend(), selected or 'the connection selected now', ''),
+    ):
+        flag = f' --connection {shlex.quote(where)}' if where in (saved_on, selected) else ''
+        for container in (name, relay, bridge, name + '-github'):
+            try:
+                found = running_containers(active, name=container)
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                raise ValueError(f'Could not confirm {container} stopped on {where}: {exc}') from exc
+            if found:
+                raise ValueError(
+                    f'{container} still runs on {where} for the old folder; run: '
+                    f'{prefix}jail stop {shlex.quote(str(old))}{flag}'
+                )
+
+
+def move_apps(old, project, state):
+    """Retire a moved project's old desktop entries and publish the new folder under its alias. The record stays
+    with the old folder until the new entry is published, so a failed move can be run again."""
+    with project_lock(old):
+        with host_config_lock():
+            check_move(old, project, state)
+        refuse_running_move(old, state)
+        set_apps(old, state, False)
+        set_apps(project, state, True, moved_from=old)
+
+
+def alias_problems(state, only=None):
+    """(problems, what Jail can't tell) about the SSH names of registered projects, for jail doctor and registration."""
+    problems, owned, records = [], ssh_alias.owned_by(state), ssh_alias.load(state)
+    unknown = []
+    for path in sorted(state.glob('*/ssh_config')):
+        tag = path.parent.name
+        if not ssh_alias.TAG.fullmatch(tag) or (only and tag != only):
+            continue
+        record = records.get(tag)
+        hosts = [('jail-env-' + tag, path)]
+        if record:
+            alias, project = record['alias'], record['project']
+            folder = shlex.quote(project)
+            if not Path(project).is_dir():
+                problems.append(
+                    f'{alias} points at {project}, which does not exist; run jail apps on --moved-from {folder} in '
+                    f'its new folder, or jail apps off {folder} --forget'
+                )
+            elif place := owned(alias):
+                problems.append(
+                    f'{place} has an SSH rule that covers {alias}, or may; use jail-env-{tag}, or jail apps on --alias NAME'
+                )
+            elif ssh_alias.published(state, tag) != alias:
+                problems.append(f'{alias} is not in the SSH file Jail generates; run jail apps on {folder}')
+            else:
+                hosts.append((alias, ssh_alias.folder(state) / 'ssh_config'))
+        for host, entry in hosts:
+            usable, why = ssh_alias.reach(state, host, entry)
+            if not usable:
+                (unknown if usable is None else problems).append(why)
+    return problems, unknown
 
 
 @engine_operation()
@@ -989,24 +1366,112 @@ def start(
     files=None,
     *,
     previous_sources=None,
+    network_mode=None,
+    strict=None,
+    trees=(),
 ):
     engine()
+    mode = network_mode or config.network_mode(profile)
+    strict = config.network_strict(profile) if strict is None else strict
+    if strict and mode == 'open':
+        raise ValueError(f'profile {profile} changed while the container was starting; run the command again')
     if platform.machine().lower() not in ('arm64', 'aarch64', 'x86_64', 'amd64'):
         raise ValueError('The qualified Codex seccomp profile supports arm64/amd64 only')
     sources = [('Project', project, True)]
     sources.extend(('Configuration input', f['source'], False) for f in (files or {}).values())
-    previous = mount_source_state(sources)
+    sources.extend(('Worktree', Path(t['path']), True) for t in trees)
+    previous = mount_source_state(sources) | worktrees.identities(trees)
     if previous_sources is not None:
         previous.update(previous_sources)
     replacing = names(project)[1] if replace else None
     with project_lock(project), launch_gate(sources, backend(), replacing=replacing) as gate:
         start_locked(
-            project, state, allow_hosts, workspace_id, profile, replace, quiet, files, sources, gate, previous=previous
+            project,
+            state,
+            allow_hosts,
+            workspace_id,
+            profile,
+            replace,
+            quiet,
+            files,
+            sources,
+            gate,
+            previous=previous,
+            mode=mode,
+            strict=strict,
+            trees=trees,
         )
 
 
-def start_locked(project, state, allow_hosts, workspace_id, profile, replace, quiet, files, sources, gate, *, previous):
+def engine_user():
+    """UID:GID of the engine's user, as plain keep-id keeps it in a container. That user owns the relay's policy and log
+    folders; this command's own number is another user's when Podman runs in a machine or on another host. The relay
+    could name that user with a keep-id number of its own, but rootless Podman copies the whole image for each ID
+    mapping it first meets, so every container of a project has the agent's mapping."""
+    try:
+        maps = json.loads(backend().run('info', '--format', 'json').stdout)['host']['idMappings']
+        ids = [next(r['host_id'] for r in maps[kind] if r['container_id'] == 0) for kind in ('uidmap', 'gidmap')]
+        if all(type(i) is int for i in ids):
+            return f'{ids[0]}:{ids[1]}'
+    except (KeyError, StopIteration, TypeError, ValueError):
+        pass
+    return f'{os.getuid()}:{os.getgid()}'
+
+
+def note_unqualified(profile):
+    if config.network_strict(profile):
+        import sealed
+
+        say(sealed.note(profile))
+
+
+def no_model(profile):
+    return (
+        f'profile {profile} sets network_mode = "none": its container has no relay and no route out, so no model can be '
+        'reached'
+    )
+
+
+_PROFILE = object()
+
+
+def refuse_offline(profile, why, info=_PROFILE):
+    """Refuse what needs a model: by the profile before anything starts, then by the container that was admitted."""
+    mode = config.network_mode(profile) if info is _PROFILE else container_mode(info)
+    if mode == 'none':
+        raise ValueError(no_model(profile) + '; ' + why)
+
+
+def refuse_offline_broker(profile, mode, binding):
+    if mode == 'none' and binding:
+        raise ValueError(
+            f'profile {profile} sets network_mode = "none", and this project is bound to the GitHub App broker, which '
+            'reaches GitHub; turn the broker off (jail github off) or use another profile'
+        )
+
+
+def start_locked(
+    project,
+    state,
+    allow_hosts,
+    workspace_id,
+    profile,
+    replace,
+    quiet,
+    files,
+    sources,
+    gate,
+    *,
+    previous,
+    mode,
+    strict=False,
+    trees=(),
+):
     import github_broker
+    import policy as relay_policy
+    import sealed
+
+    require_current_controller()
 
     tag, name, relay, bridge, network = names(project)
     base = state / tag
@@ -1014,6 +1479,7 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
     if link:
         raise ValueError(f'Jail state path must not contain symlinks: {link}')
     base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    relay_policy.refuse_wider_mode(base / 'relay', backend(), mode)
     for rel in (
         'known_hosts',
         'ssh_config',
@@ -1034,6 +1500,9 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
     previous_records = (read_home_record(state, tag), read_home_record(state, tag, PENDING_HOME))
     app = config.github_app(profile)
     github = github_broker.check_app(project, app)
+    sealed.refuse_broker(profile, strict, github)
+    refuse_offline_broker(profile, mode, github)
+    new = bool(_CHOSEN.get()) and not (base / images.FILE).exists() and not started_before(state, tag)
     selection = expected_home(state, tag, profile, github)
     home = Path(selection['home'])
     active_brokers = [
@@ -1053,19 +1522,22 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         if not inspect(name + '-github'):
             raise ValueError(legacy_broker_stop_message(project))
     if github:
-        require_current_broker_controller()
         refuse_github_token(files)
     for p in (base / 'policy', home):
         if link := state_path_symlink(p):
             raise ValueError(f'Jail state path must not contain symlinks: {link}')
         p.mkdir(mode=0o700, parents=True, exist_ok=True)
     policy = base / 'policy'
+    workdir = opened_at(project)
     binding = {
         'backend': 'codex-openai',
         'workspace': '/workspace',
+        'project': workdir,
         'apps': sorted(APPS),
         'profile': profile,
         'allow_hosts': sorted(allow_hosts),
+        'network_mode': mode,
+        'network_strict': strict,
     }
     destinations(APPS, allow_hosts)  # validate before anything starts
     if workspace_id:
@@ -1074,6 +1546,8 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         binding['chatgpt_workspace_id'] = workspace_id.lower()
     if files:
         binding['files'] = files
+    if trees:
+        binding['worktrees'] = list(trees)
     wanted = json.dumps(binding)
     info = inspect(name)
     running = info and info['State']['Running']
@@ -1096,9 +1570,10 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         if not quiet:
             say(f'{name} is already running for {project}')
         return
-    image = controller_image()
+    image = agent_image()
     if backend().run('image', 'inspect', image, check=False).returncode:
         raise ValueError(f'Image {image} is missing; run: jail setup')
+    worktrees.check_shared(backend(), controller_image(), project, trees)  # before anything stops
     existing = info or inspect(bridge) or inspect(relay) or inspect(name + '-github')
     if existing:
         recheck_mount_sources(sources, previous=previous)
@@ -1113,7 +1588,7 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         data = read_provider_input(path, 'Configuration input')
         if hashlib.sha256(data).hexdigest() != item['sha256']:
             raise ValueError(f'Configuration input {path} changed before launch; retry the command')
-    say(f'sharing {project} with the container at /workspace')
+    say(f'sharing {project} with the container at {workdir}')
     key = base / 'client_key'
     if key.is_symlink():
         raise ValueError('SSH identity must not be a symlink')
@@ -1146,19 +1621,28 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
                 0o600,
             )
             write_managed(session_file, wanted)
-            configure_claude(home, 'claude' in profile_remote(state, profile, home), config.strict_privacy(profile))
+            if kept := claude_settings(home, profile, 'claude' in profile_remote(state, profile, home), mode):
+                say(
+                    f'left {" and ".join(kept)} in {home}/.claude/settings.json: nothing records that Jail wrote them, and '
+                    'they name a relay this container does not have; remove them if you did not set them'
+                )
             if old_home and old_home != home and old_home.is_dir():
                 claude = 'claude' in profile_remote(state, left, old_home)
-                configure_claude(old_home, claude, config.strict_privacy(left))
+                claude_settings(old_home, left, claude)
         # Legacy policy files lived in the agent's mount. Only the relay gets the current policy.
         (policy / 'relay-policy.json').unlink(missing_ok=True)
-        relay_dir = publish_policy(project, state, allow_hosts, profile)
+        relay_dir = publish_policy(project, state, allow_hosts, profile, mode, strict=strict)
+        if mode != 'none':
+            relay_policy.require_strict(relay_dir, strict)
+        log = relay_policy.make_log_dir(project) if mode == 'open' else None
         prepare_accounts(policy)
         make_profile_dir(home, '.claude/remote/run')
         make_profile_dir(home, '.t3')
         t3_home = t3_home_dir(state, profile, tag, home)
         sshd = server_identity(base)
-        say('starting the egress relay')
+        if mode != 'none':
+            say('starting the egress relay')
+            relay_policy.note_engine(relay_dir, backend())
         # No network DNS: Podman would list the internal network's resolver first in the relay's
         # resolv.conf, and it answers only container names, so every public lookup failed.
         # The environment finds the relay through --add-host instead and gets no DNS of its own.
@@ -1169,27 +1653,31 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
         backend().create_network(egress, disable_dns=True, labels={LABEL: ''})
         common = ['--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--label', LABEL]
         sidecar = [*common, '--pids-limit=256']
-        backend().run(
-            'run',
-            '-d',
-            '--name',
-            relay,
-            '--network=' + egress,
-            *sidecar,
-            '--user=1001:1001',
-            *mount(relay_dir, '/run/relay-policy', True),
-            '--entrypoint=/opt/venv/bin/python',
-            controller_image(),
-            '-I',
-            '/opt/agent-environment/relay.py',
-            '--client',
-            client,
-        )
-        backend().connect_network(network, relay)
-        proxy = inspect(relay)['NetworkSettings']['Networks'][network]['IPAddress']
+        proxy = None
+        if mode != 'none':
+            backend().run(
+                'run',
+                '-d',
+                '--name',
+                relay,
+                '--network=' + egress,
+                *sidecar,
+                '--user',
+                engine_user(),
+                *mount(relay_dir, '/run/relay-policy', True),
+                *(mount(log, '/run/relay-log') if log else []),
+                '--entrypoint=/opt/venv/bin/python',
+                controller_image(),
+                '-I',
+                '/opt/agent-environment/relay.py',
+                *(['--log', '/run/relay-log/shared.jsonl'] if log else []),
+                '--client',
+                client,
+            )
+            backend().connect_network(network, relay)
+            proxy = inspect(relay)['NetworkSettings']['Networks'][network]['IPAddress']
         broker = start_github_broker(project, base, network, sidecar, app, egress=egress, client=client, binding=github)
         say("starting the container and checking Codex's sandbox")
-        workdir = opened_at(project)
         agent_args = [
             'run',
             '-d',
@@ -1199,12 +1687,14 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
             network,
             '--ip',
             client,
-            '--add-host',
-            'agent-proxy:' + proxy,
+            *(['--add-host', 'agent-proxy:' + proxy] if proxy else []),
+            *(['--add-host', 'agent-proxy-open:' + proxy] if proxy and mode == 'open' else []),
             *(['--add-host', 'jail-github-broker:' + broker] if broker else []),
             *common,
             '--label',
             f'{VERSION_LABEL}={VERSION}',
+            '--label',
+            f'{MODE_LABEL}={mode}',
             *(['--label', f'{BROKER_BINDING_LABEL}={selection["binding"]}'] if broker else []),
             '--security-opt=seccomp=' + str(ROOT / 'containers/codex-seccomp.json'),
             '--security-opt=' + CODEX_LABEL,
@@ -1221,14 +1711,15 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
             *mount(policy, '/run/codex-policy', True),
             *mount(policy / 'passwd', '/etc/passwd', True),
             *mount(policy / 'group', '/etc/group', True),
+            *[w for target, path in (sealed.files() if strict else {}).items() for w in mount(path, target, True)],
             *[w for target, f in (files or {}).items() for w in mount(f['source'], target, True, resolve_source=False)],
-            *mount(project, '/workspace', resolve_source=False),
-            *(mount(project, workdir, resolve_source=False) if workdir != '/workspace' else []),
+            *mount(project, workdir, resolve_source=False),
+            *[w for t in trees for w in mount(t['path'], t['path'], resolve_source=False)],
             '--workdir=' + workdir,
-            *[w for k, v in SESSION_ENV.items() for w in ('-e', f'{k}={v}')],
+            *[w for k, v in SESSION_ENV.items() if proxy or k not in PROXY_ENV for w in ('-e', f'{k}={v}')],
             '-e',
             'JAIL_PROJECT=' + workdir,
-            controller_image(),
+            agent_image(),
         ]
         # The relay and broker may take time to start. Scan again at the project mount, while cleanup can undo
         # whatever this launch already created.
@@ -1307,13 +1798,16 @@ def start_locked(project, state, allow_hosts, workspace_id, profile, replace, qu
             'connection': selected_connection,
             'engine': selected_engine,
             'session': session_digest(wanted),
+            **({'new': True} if new else {}),
         }
         if not matches_home(inspect(name), record):
             raise ValueError('Could not confirm the running container mounted the selected profile home')
         with remote_lock(state):
             write_managed(base / MOUNTED_HOME, json.dumps(record), 0o600)
             pending.unlink(missing_ok=True)
-        if remote:
+        if remote and mode == 'none':
+            say('Remote Control stays off: ' + no_model(profile))
+        elif remote:
             say('starting Remote Control for ' + ', '.join(remote))
             start_remote(project, remote)
         say(f'ready: {name} for {project}')
@@ -1337,7 +1831,10 @@ def up_to_date(info):
     """A running environment matches this jail-env code and the current image build."""
     if (info['Config'].get('Labels') or {}).get(VERSION_LABEL) != VERSION:
         return False
-    image = backend().image_id(controller_image()) or ''
+    image = backend().image_id(agent_image()) or ''
+    chosen = _CHOSEN.get()
+    if not image and chosen and chosen['target'] != 'env':
+        return False  # a saved choice that's gone is reported, whatever is running
     return not image or info.get('Image', '').removeprefix('sha256:') == image
 
 
@@ -1350,7 +1847,7 @@ def saved(project, state):
         extra = binding.get('allow_hosts')
         if extra is None and (policy / 'relay-policy.json').is_file():
             # Started before the policy moved out of this folder: recover its extra hosts once.
-            known = {d['host'] for d in destinations(APPS)['destinations']}
+            known = {d.get('host') for d in destinations(APPS)['destinations']}
             extra = [
                 r['host']
                 for r in json.loads((policy / 'relay-policy.json').read_text())['destinations']
@@ -1430,6 +1927,12 @@ def refresh_entries(state):
                         say(f'updated the saved SSH entry {path}')
             except (OSError, ValueError) as exc:
                 say(f'left the saved SSH entry {path} as it is ({exc}); run jail apps off, then on, in its project')
+    if (state / ssh_alias.FOLDER).is_dir():
+        try:
+            with host_config_lock():
+                commit_aliases(state, ssh_alias.load(state))
+        except (OSError, ValueError) as exc:
+            say(f'left the readable SSH aliases as they are ({exc})')
     return 0
 
 
@@ -1581,6 +2084,36 @@ def mounted_files(project, state):
         return {}
 
 
+def started_worktrees(project, state):
+    """The worktrees the project's container was last started with, from its settings."""
+    try:
+        return json.loads(saved_policy_session(state, names(project)[0])).get('worktrees') or []
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
+def started_mode(project, state):
+    """(network mode, strict) the project's container was last started with, from its settings."""
+    try:
+        binding = json.loads(saved_policy_session(state, names(project)[0]))
+        return binding.get('network_mode') or 'relay', bool(binding.get('network_strict'))
+    except (OSError, ValueError, AttributeError):
+        return 'relay', False
+
+
+def relay_strict(project, state, started):
+    """Whether the running relay is strict: as its container started, or 'narrowed' when a refresh made it strict
+    since, which only a new start undoes (and only a new start denies the tools too)."""
+    import policy
+
+    relay = state / names(project)[0] / 'relay'
+    try:
+        narrowed = policy.read_compiled(relay).get('strict', False) and not started
+    except (OSError, ValueError):
+        narrowed = (relay / policy.POLICY_NAME).exists()  # unreadable: never taken for the wider one
+    return 'narrowed' if narrowed else started
+
+
 _HELD = {}  # (lock path, thread) -> [the open, locked file, depth]
 
 
@@ -1628,6 +2161,7 @@ def started_under(info, project, state):
 
 
 @engine_operation()
+@chosen_image
 def ensure(
     project,
     state,
@@ -1638,12 +2172,15 @@ def ensure(
     restart=False,
     *,
     project_identity=None,
+    network=None,
 ):
     """Start the project's container unless an up-to-date one is running; settings default to the last start.
     Returns the profile it runs with. A running container that needs replacing (a profile switch, other extra
     hosts or pin, an older image) is replaced only when nothing else runs in it, or with restart. Everything is
-    read and decided under the project lock, so a start in another process can't change it in between."""
+    read and decided under the project lock, so a start in another process can't change it in between. network: the
+    mode the command asked for, refused here if the profile's is another by now."""
     import github_broker
+    import sealed
 
     validate_state_root()
     with project_lock(project):
@@ -1669,9 +2206,20 @@ def ensure(
         kept = previous[1] if profile == previous[2] else None  # never carry a pin over to another profile
         configured = config.allow_hosts(project)  # [projects] allow_hosts in config.toml, when the file sets them
         hosts = tuple(allow_hosts) if allow_hosts else tuple(configured) if configured is not None else previous[0]
-        wanted = (hosts, workspace_id or pinned or kept, profile)
+        settings = config.profile_settings(profile)
+        mode, strict = settings['network_mode'] or 'relay', bool(settings['network_strict'])
+        if network not in (None, mode):
+            raise ValueError(
+                f'--network {network} was asked for, but profile {profile} now sets network_mode = "{mode}"; nothing '
+                'was started. Run the command again, or add --temp'
+            )
+        wanted = (hosts, workspace_id or pinned or kept, profile, mode, strict)
+        started, started_strict = started_mode(project, state)
+        previous = (*previous, started, relay_strict(project, state, started_strict))
         name, bridge = names(project)[1], names(project)[3]
         github = github_broker.check_app(project, config.github_app(profile))
+        sealed.refuse_broker(profile, strict, github)
+        refuse_offline_broker(profile, mode, github)
         tag = names(project)[0]
         record = settled_home(state, tag)
         mounted = read_home_record(state, tag)
@@ -1691,8 +2239,22 @@ def ensure(
             raise ValueError(
                 f'{project} runs with a different state mount. Stop the project: {retire_project_hint(name, project)}'
             )
+        if strict and (refusal := images.strict_refusal(_CHOSEN.get(), profile)):
+            if info and info['State']['Running']:  # it isn't reused or replaced, but its relay can narrow
+                import network as network_rules
+
+                network_rules.refresh_policy(project)
+                if previous[2] != profile:
+                    refusal += f'. Until then its container keeps the network of profile {previous[2]}'
+            raise ValueError(refusal)
         current = info and info['State']['Running'] and up_to_date(info) and not stopped(bridge)
         same_files = files == mounted_files(project, state)
+        trees, gone = worktrees.current(project, state / tag)
+        worktrees.refuse_around([t['path'] for t in trees], [f['source'] for f in files.values()])
+        for path, why in gone.items():
+            say(worktrees.skipped(project, path, why))
+        started_trees = started_worktrees(project, state)
+        same_trees = trees == started_trees
         if github:
             refuse_github_token(files)
         selection = expected_home(state, tag, profile, github)
@@ -1700,8 +2262,12 @@ def ensure(
         same_home = same_home and all(record.get(k) == v for k, v in selection.items())
         if same_home and github:
             same_home = broker_engine_matches(record, identity, info)
-        if current and wanted == previous and same_files and same_home and not restart:
-            reconcile(project, state, wanted[0], wanted[2])  # profile settings changes apply now
+        same_rest = current and wanted == previous and same_files and same_home
+        if same_rest and not restart and not same_trees and worktrees.only_gone(started_trees, trees, gone):
+            # What is left is no reason to refuse a session: the container is replaced once nothing runs in it.
+            same_trees = bool(active_sessions(name) or admitted_elsewhere(project, state))
+        if same_rest and same_trees and not restart:
+            reconcile(project, state, wanted[0], wanted[2], wanted[3], strict)  # profile settings changes apply now
             admit(project, state)
             return wanted[2]
         refuse_legacy_roots()  # before anything is stopped or built; the launch gate checks again
@@ -1713,10 +2279,13 @@ def ensure(
         ensure_engine()
         if check and project_identity is None:
             workspace(project)
-        image = controller_image()
+        image = agent_image()
         if backend().run('image', 'inspect', image, check=False).returncode:
+            if image != controller_image():
+                raise ValueError(images.gone(_CHOSEN.get()))
             if image != BUILD_TAG:
                 raise ValueError(f'the image installed with this Jail ({image[:19]}) is gone; run: jail setup')
+            refuse_other_target(image, 'env')
             with launch_lock():
                 refuse_legacy_roots()
                 refuse_legacy_containers(running_containers(backend()))
@@ -1727,13 +2296,33 @@ def ensure(
         if info and info['State']['Running'] and not restart:
             busy = active_sessions(name) or admitted_elsewhere(project, state)
             if busy:
-                reason = replacement_reason(info, wanted, previous, same_files, same_home)
+                if strict:  # can't be replaced yet, but its relay can narrow
+                    import network as network_rules
+
+                    network_rules.refresh_policy(project)
+                reason = replacement_reason(info, wanted, previous, same_files, same_home, same_trees)
+                kept = (
+                    f'. Until then it keeps the network of profile {previous[2]}'
+                    if strict and previous[2] != profile
+                    else ''
+                )
                 raise ValueError(
                     f'the project container has to be replaced ({reason}), but '
                     f'{busy} process{"es are" if busy > 1 else " is"} still running in it (a terminal, a desktop app or '
-                    'Remote Control). Finish them, or pass --restart to replace it now'
+                    f'Remote Control). Finish them, or pass --restart to replace it now{kept}'
                 )
-        start(project, state, *wanted, replace=True, quiet=True, files=files, previous_sources=previous_sources)
+        start(
+            project,
+            state,
+            *wanted[:3],
+            replace=True,
+            quiet=True,
+            files=files,
+            previous_sources=previous_sources,
+            network_mode=mode,
+            strict=strict,
+            trees=trees,
+        )
         admit(project, state)
     return wanted[2]
 
@@ -1774,16 +2363,45 @@ def admitted_elsewhere(project, state):
 
 
 @engine_operation()
-def login(project, state, allow_hosts=None, workspace_id=None, profile=None, restart=False, *, project_identity=None):
+def login(
+    project,
+    state,
+    allow_hosts=None,
+    workspace_id=None,
+    profile=None,
+    restart=False,
+    *,
+    project_identity=None,
+    network=None,
+):
     """jail codex --login: the profile's Codex sign-in through the container's SSH tunnel."""
     state = Path(state)
     validate_state_root()
     state.mkdir(parents=True, exist_ok=True, mode=0o700)  # a first sign-in may come before any start
-    ensure(project, state, allow_hosts, workspace_id, profile, restart=restart, project_identity=project_identity)
+    refuse_offline(next_profile(project, state, profile), 'sign in with another profile')
+    profile = ensure(
+        project,
+        state,
+        allow_hosts,
+        workspace_id,
+        profile,
+        restart=restart,
+        project_identity=project_identity,
+        network=network,
+    )
+    refuse_offline(profile, 'sign in with another profile', inspect(names(project)[1]))
     print(
         'Open the printed URL in your browser on this Mac; the sign-in returns through the SSH tunnel.', file=sys.stderr
     )
-    return subprocess.call(login_command(project, state))
+    return sign_in(project, state)
+
+
+def sign_in(project, state):
+    """Its SSH connection is a `jail connect` of its own, which has to reach the engine this operation is on. The
+    variable is Podman's own: Jail's would also name another set of installed images."""
+    route = podman.fixed_route(docker)
+    env = {'CONTAINER_CONNECTION': route[1]} if route and route[0] == '--connection' else {}
+    return subprocess.call(login_command(project, state), env={**os.environ, **env})
 
 
 def active_sessions(name):
@@ -1800,11 +2418,16 @@ def active_sessions(name):
     return sum(1 for row in rows if row[0] != '1')
 
 
-def replacement_reason(info, wanted, previous, same_files=True, same_home=True):
+def replacement_reason(info, wanted, previous, same_files=True, same_home=True, same_trees=True):
     if not up_to_date(info):
         return 'it runs an older Jail image or version'
     if wanted[2] != previous[2]:
         return f'profile {previous[2]} to {wanted[2]}'
+    if wanted[3] != previous[3]:
+        return f'network mode {previous[3]} to {wanted[3]}'
+    if wanted[4] != previous[4]:
+        was = ' since it started' if previous[4] == 'narrowed' else ''
+        return 'network_strict was turned ' + ('on' if wanted[4] else 'off') + was
     if wanted[0] != previous[0]:
         return 'other extra hosts'
     if wanted[1] != previous[1]:
@@ -1813,27 +2436,42 @@ def replacement_reason(info, wanted, previous, same_files=True, same_home=True):
         return "the profile's provider_env, ca_file or managed_settings changed"
     if not same_home:
         return 'the profile home or GitHub binding changed'
+    if not same_trees:
+        return 'other worktrees'
     return 'its desktop bridge stopped'
 
 
-def reconcile(project, state, allow_hosts, profile):
-    """Apply the profile's current settings to a running shared container: privacy, the relay's presets (the
+def reconcile(project, state, allow_hosts, profile, mode, strict=False):
+    """Apply the profile's current settings to a running shared container: privacy, the relay's rules (the
     relay reloads them; open tunnels to removed destinations close), and a check that its GitHub binding still
     uses the profile's App."""
     with remote_lock(state):
         home = project_home(project, state, profile)
         claude = 'claude' in profile_remote(state, profile, home)
-        configure_claude(home, claude, config.strict_privacy(profile))
-    if (state / names(project)[0] / 'relay').is_dir():
-        publish_policy(project, state, allow_hosts, profile)
+        claude_settings(home, profile, claude, mode)
+    relay = state / names(project)[0] / 'relay'
+    if relay.is_dir():
+        import policy
+
+        # In the form the running relay reads, as a refresh does.
+        schema, kept = 4, None
+        if (relay / policy.POLICY_NAME).exists():
+            schema = policy.relay_schema(relay)
+            running = policy.read_compiled(relay)
+            strict = strict or running.get('strict', False)
+            kept = running.get('presets') if running.get('strict') else None
+        publish_policy(project, state, allow_hosts, profile, mode, schema, strict, kept)
+        # The container keeps the tools it started with, so it isn't reused for a profile that turned strict meanwhile.
+        if mode != 'none':
+            policy.require_strict(relay, strict)
 
 
-def set_apps(project, state, on):
+def set_apps(project, state, on, **choices):
     base = state / names(project)[0]
     name = names(project)[1]
     with project_lock(project):
         if on:
-            publish_apps(base, state, name, project)
+            publish_apps(base, state, name, project, **choices)
         else:
             errors = []
             with teardown_step(errors, 'Could not remove the saved SSH entry'):
@@ -1843,6 +2481,10 @@ def set_apps(project, state, on):
             with teardown_step(errors, 'Could not remove the Claude Desktop entry'):
                 with host_config_lock():
                     register_desktop(project, name, remove=True, state=state)
+            with teardown_step(errors, 'Could not remove the SSH alias'):
+                with host_config_lock():
+                    if ssh_alias.folder(state).is_dir():
+                        commit_aliases(state, ssh_alias.load(state))
             if errors:
                 raise ValueError('\n'.join(errors))
 
@@ -1865,11 +2507,13 @@ def stop_project(project, state, *, apps, remote, stop_options):
     return int(bool(errors or remote_status))
 
 
-def checklist(project, state):
+def checklist(project, state, offline=False):
     """What is set up and what is still yours to do, with the exact command or click for each."""
     profile = (saved(project, state) or ((), None, 'default'))[2]
+    if offline:  # every step below signs in or connects an app that needs a model
+        return profile, []
     home = project_home(project, state, profile)
-    name = names(project)[1]
+    name, why = ssh_entry(project, state)
     folder = opened_at(project)
     steps = [
         (
@@ -1890,12 +2534,17 @@ def checklist(project, state):
     ]
     if read_home_record(state, names(project)[0]) and home.is_relative_to(state.parent.resolve() / BROKER_HOMES):
         steps[-1] = (True, 'GitHub App broker (pushes and pull requests)', 'set the binding on the host')
+    if apps_enabled(project, state) and not name:
+        steps.append((False, 'Desktop apps', 'SSH does not reach this project; run: jail doctor'))
+        return profile, steps
+    if why:
+        steps.append((False, 'Desktop apps', 'Jail cannot tell whether SSH reaches this project; run: jail doctor'))
     if apps_enabled(project, state):
         steps.append(
             (
                 None,
                 'Claude Desktop',
-                f'Code tab > environment menu (shows "Local") > SSH > "{desktop_name(project)}", folder {folder}. Desktop signs itself in.',
+                f'Code tab > environment menu (shows "Local") > SSH > "{registered_name(project)}", folder {folder}. Desktop signs itself in.',
             )
         )
         steps.append(
@@ -1915,26 +2564,62 @@ def checklist(project, state):
     return profile, steps
 
 
-def guidance(project, state):
-    profile, steps = checklist(project, state)
+def guidance(project, state, offline=False):
+    profile, steps = checklist(project, state, offline)
     lines = [
         f'jail: the Jail container for {project} is running. Claude Code and Codex share it'
         + (f' (profile {profile}).' if profile != 'default' else '.'),
         '  Open: jail claude -i   jail codex -i   jail shell',
     ]
+    if offline:
+        lines[-1] = '  Open: jail shell   jail exec -- COMMAND'
     lines.append('  Left for you:' if any(done is not True for done, _, _ in steps) else '  Nothing left to set up.')
     for done, what, how in steps:
         mark = '\u2713' if done else ('\u25cb' if done is False else '\u2192')
         lines.append(f'   {mark} {what}' + ('' if done else f': {how}'))
     if apps_enabled(project, state):
         lines.append('  The desktop apps start this container by themselves. Remove them with: jail stop --apps')
-    else:
+    elif not offline:
         lines.append('  Desktop apps: add --apps to connect Claude Desktop, the ChatGPT app and T3 Code')
     return '\n'.join(lines)
 
 
+def registration(project, state):
+    """The names and state of a project the desktop apps can reach, in one place."""
+    info = status(project, state)
+    last = saved(project, state)
+    lines = [
+        f'  SSH alias    {info["alias"] or "none that SSH reaches"}'
+        + (f' (also {info["container"]})' if info['alias'] not in (None, info['container']) else ''),
+        f'  App name     {registered_name(project)}',
+        f'  Engine       {engine_text(info)}',
+        f'  Profile      {last[2] if last else "default"}',
+        f'  Connection   {info["connection_status"]}',
+    ]
+    try:
+        problems, unknown = alias_problems(state, names(project)[0])
+        lines += [f'  Warning      {p}' for p in problems + unknown]
+    except (OSError, ValueError) as exc:
+        lines.append(f'  Warning      {exc}')
+    return '\n'.join(lines)
+
+
+def engine_text(info):
+    return info['engine'] + (f' (connection {info["engine_connection"]})' if info.get('engine_connection') else '')
+
+
 def desktop_name(project):
     return 'Jail: ' + Path(project).name
+
+
+def registered_name(project):
+    """The name Claude Desktop shows for the project."""
+    path, name = Path.home() / '.claude/settings.json', names(project)[1]
+    try:
+        entries = json.loads(path.read_text()).get('sshConfigs', [])
+        return next(e['name'] for e in entries if isinstance(e, dict) and e.get('id') == name)
+    except (OSError, ValueError, AttributeError, TypeError, KeyError, StopIteration):
+        return desktop_name(project)
 
 
 def register_desktop(project, name, remove=False, state=None):
@@ -1962,7 +2647,14 @@ def register_desktop(project, name, remove=False, state=None):
 
     entries = [e for e in data.get('sshConfigs', []) if not stale(e)]
     if not remove:
-        entries.append({'id': name, 'name': desktop_name(project), 'sshHost': name})
+        # sshHost stays jail-env-<id>, which the menu never shows, so an entry survives an upgrade and a rollback.
+        label = desktop_name(project)
+        mine = next((e for e in data.get('sshConfigs', []) if isinstance(e, dict) and e.get('id') == name), {})
+        others = {e.get('name') for e in entries if isinstance(e, dict)}
+        marked = f'{label} ({name.removeprefix("jail-env-")[:6]})'
+        if label in others or (mine.get('name') == marked and marked not in others):
+            label = marked
+        entries.append({'id': name, 'name': label, 'sshHost': name})
     if entries:
         data['sshConfigs'] = entries
     else:
@@ -1979,14 +2671,10 @@ def signed_in(project, state):
     return (project_home(project, state, profile) / '.codex/auth.json').is_file()
 
 
-NAMES = {'claude': 'Claude Code', 'codex': 'Codex', 'shell': 'A shell', 'exec': 'A command'}
-
-
 def exec_command(project, tool, arguments=(), *, container=None):
     """Enter the running container directly, through ENTER; no SSH is involved in terminal use."""
     argv = {
-        'claude': ['claude', *arguments],
-        'codex': ['codex', *arguments],
+        **{name: [*(h.command or (name,)), *arguments] for name, h in HARNESSES.items()},
         'shell': ['bash', '-l', *arguments],
         'exec': list(arguments),
     }[tool]
@@ -2004,6 +2692,7 @@ def exec_command(project, tool, arguments=(), *, container=None):
             if os.environ.get(k)
             for w in ('-e', f'{k}={os.environ[k]}')
         ],
+        *[w for k, v in (HARNESSES[tool].env if tool in HARNESSES else ()) for w in ('-e', f'{k}={v}')],
         container or names(project)[1],
         *ENTER,
         *argv,
@@ -2024,42 +2713,81 @@ def run(
     restart=False,
     *,
     project_identity=None,
+    network=None,
+    alias=None,
+    moved_from=None,
+    acp_stdio=None,
 ):
-    """jail claude|codex|shell|exec: start the project's container; -i opens the tool; --apps connects the apps."""
+    """jail TOOL: start the project's container; -i opens the tool; --apps connects the apps; --acp (acp_stdio,
+    its client's streams) runs the tool as an ACP agent."""
     validate_state_root()
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    terminal = tool in ('shell', 'exec') or interactive
+    # The harnesses with a desktop app or Remote Control can also only start the container.
+    only_start = tool in HARNESSES and HARNESSES[tool].bundled
+    terminal = not only_start or interactive or acp_stdio is not None
+    if note := worktrees.linked_project(project):
+        say(note)
     checked = {'project_identity': project_identity} if project_identity is not None else {}
+    if network is not None:
+        checked['network'] = network
     with project_lock(project):  # the start and the desktop entry together, so an apps off lands before or after
+        if remote:
+            refuse_offline(next_profile(project, state, profile), 'Remote Control needs one')
+        # Refused before anything starts; both are decided again when they are committed.
+        if alias or moved_from:
+            with host_config_lock():
+                if moved_from:
+                    check_move(moved_from, project, state)
+                else:
+                    ssh_alias.claim(state, project, names(project)[0], alias)
         profile = ensure(project, state, allow_hosts, None, profile, check=True, restart=restart, **checked)
+        info = inspect(names(project)[1])
+        offline = container_mode(info) == 'none'
+        if remote:
+            refuse_offline(profile, 'Remote Control needs one', info)  # before app settings or another start
         if terminal:
             # An explicit restart can replace the admitted container after the lock is released.
-            info = inspect(names(project)[1])
             container = info and info.get('Id')
             if not container:
                 raise ValueError('Could not identify the project container for this session')
-        if apps is not None:
-            set_apps(project, state, apps)
+        if moved_from:
+            move_apps(moved_from, project, state)
+        elif apps is not None:
+            set_apps(project, state, apps, **({'alias': alias} if alias else {}))
+    if offline and (apps or tool in REMOTE_TOOLS):
+        say(no_model(profile) + '; use jail shell or jail exec')
+    if apps:
+        note_unqualified(profile)
     if remote and (code := remote_control(project, state, 'on', (tool,), profile, **checked)):
         return code
     # Codex's browser sign-in calls back to the container, so it runs through the private SSH tunnel.
-    if (apps or (tool == 'codex' and interactive)) and not signed_in(project, state) and sys.stdin.isatty():
+    if (
+        not offline
+        and (apps or (tool == 'codex' and interactive))
+        and not signed_in(project, state)
+        and sys.stdin.isatty()
+    ):
         say('Codex needs a one-time sign-in. Open the URL below in your browser on this Mac.')
-        subprocess.call(login_command(project, state))
+        sign_in(project, state)
     if terminal:
         if tool != 'exec':
             print(
-                f'\U0001f512 jail: {NAMES[tool]} is running in the Jail container for {project}.',
+                f'\U0001f512 jail: {TITLES[tool]} is running in the Jail container for {project}.',
                 file=sys.stderr,
                 flush=True,
             )
+        if acp_stdio is not None:
+            words = exec_command(project, tool, arguments, container=container)
+            return acp.run([*backend().command_prefix(), *words], project, opened_at(project), acp_stdio)
         return (
             backend()
             .run(*exec_command(project, tool, arguments, container=container), capture=False, check=False)
             .returncode
         )
-    print(guidance(project, state), file=sys.stderr)
+    print(guidance(project, state, offline), file=sys.stderr)
+    if apps:
+        print(registration(project, state), file=sys.stderr)
     return 0
 
 
@@ -2116,6 +2844,7 @@ def main(argv=None):
     if args.command == 'refresh-entries':
         return refresh_entries(state)
     if args.command == 'build':
+        refuse_other_target(BUILD_TAG, 'env')
         engine()
         backend().run(
             'build', '--target', 'env', '-f', ROOT / 'containers/Containerfile', '-t', BUILD_TAG, ROOT, capture=False

@@ -3,6 +3,7 @@ test gives answers, for macOS, Ubuntu, Debian and Fedora. Real installs run in C
 import hashlib
 import os
 import pty
+import pwd
 import re
 import select
 import shlex
@@ -15,8 +16,17 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_ROOT = ROOT
 REAL = ('sh', 'sed', 'grep', 'cat', 'dirname', 'tr', 'mkdir', 'env', 'chmod', 'awk', 'head', 'mktemp', 'rm',
         'readlink', 'cmp')
+_REAL_PATHS = {tool: shutil.which(tool) for tool in REAL}
+_REAL_ID = shlex.quote(shutil.which('id'))
+_CURRENT_USER = pwd.getpwuid(os.getuid()).pw_name
+_LN_SCRIPT = (
+    f'#!{sys.executable}\nimport os, sys\n'
+    'assert sys.argv[1:3] == ["-T", "--"] and len(sys.argv) == 5\n'
+    'os.link(*sys.argv[3:])\n'
+)
 OS_RELEASE = {'ubuntu': 'ID=ubuntu\nVERSION_ID="24.04"\n', 'debian': 'ID=debian\nVERSION_ID="12"\n',
               'fedora': 'ID=fedora\nVERSION_ID=41\n', 'arch': 'ID=arch\n'}
 
@@ -29,6 +39,32 @@ def replace_once(text, pattern, replacement):
     text, count = re.subn(pattern, lambda match: replacement, text, flags=re.MULTILINE)
     assert count == 1, pattern
     return text
+
+
+def _build_install_sh_template(root):
+    text = (root / 'install.sh').read_text()
+    assert '__BOX_' not in text
+    text = replace_once(text, r'^TOOL_PATH=.*$', 'TOOL_PATH=__BOX_BIN__')
+    text = replace_once(text, r'^PRIVILEGED_PATH=.*$', 'PRIVILEGED_PATH=__BOX_PRIV__')
+    text = replace_once(text, r'^PODMAN_PATH=.*$', 'PODMAN_PATH=__BOX_PODMAN__')
+    text = replace_once(text, r'^PYTHON_CANDIDATES=.*$', 'PYTHON_CANDIDATES=__BOX_CANDIDATES__')
+    text = replace_once(text, r'^ROOT_PYTHON_CANDIDATES=.*$', 'ROOT_PYTHON_CANDIDATES=__BOX_CANDIDATES__')
+    text = replace_once(
+        text,
+        r'^system_root_home\(\) \{\n[\s\S]*?^\}',
+        'system_root_home() {\n  printf "%s\\n" __BOX_ROOT_HOME__\n}',
+    )
+    values = '\n'.join(
+        f'  {key}=__BOX_{key}__'
+        for key in ('SYSTEM', 'MACHINE', 'OS_RELEASE', 'SUBIDS', 'USERNS', 'SYSCTL_D', 'IN_CONTAINER')
+    )
+    return replace_once(text, r'^system_inputs\(\) \{\n[\s\S]*?^\}', f'system_inputs() {{\n{values}\n}}')
+
+
+_INSTALL_SH_TEMPLATE = _build_install_sh_template(_DEFAULT_ROOT)
+_PLACEHOLDER_RE = re.compile(
+    r'__BOX_(?:BIN|PRIV|PODMAN|CANDIDATES|ROOT_HOME|SYSTEM|MACHINE|OS_RELEASE|SUBIDS|USERNS|SYSCTL_D|IN_CONTAINER)__'
+)
 
 
 def piped_with_terminal(script, args, env, answer):
@@ -62,12 +98,10 @@ def box(tmp_path):
     and the real basics the script needs."""
     bin_dir, log = tmp_path / 'bin', tmp_path / 'calls.log'
     bin_dir.mkdir()
-    for tool in REAL:
-        (bin_dir / tool).symlink_to(shutil.which(tool))
+    for tool, path in _REAL_PATHS.items():
+        (bin_dir / tool).symlink_to(path)
     # BSD ln has no -T. The fixture uses the same exclusive link behavior on both hosts.
-    (bin_dir / 'ln').write_text(f'#!{sys.executable}\nimport os, sys\n'
-                               'assert sys.argv[1:3] == ["-T", "--"] and len(sys.argv) == 5\n'
-                               'os.link(*sys.argv[3:])\n')
+    (bin_dir / 'ln').write_text(_LN_SCRIPT)
     (bin_dir / 'ln').chmod(0o755)
 
     def stub(name, body='exit 0'):
@@ -87,18 +121,10 @@ def box(tmp_path):
         return f'while [ $# -gt 1 ]; do [ "$1" = -o ] && printf %s {shlex.quote(payload)} > "$2"; shift; done'
 
     def render(script, *, system='Linux', machine='x86_64', container=0, edit=None):
-        text = (ROOT / 'install.sh').read_text()
-        # This fixture builds a separate installer. The production installer cannot select these inputs.
-        text = replace_once(text, r'^TOOL_PATH=.*$', f'TOOL_PATH={shlex.quote(str(bin_dir))}')
-        text = replace_once(text, r'^PRIVILEGED_PATH=.*$', f'PRIVILEGED_PATH={shlex.quote(str(bin_dir))}')
-        text = replace_once(text, r'^PODMAN_PATH=.*$', f'PODMAN_PATH={shlex.quote(str(tmp_path / "podman-bin"))}')
-        candidates = f'{bin_dir}/python3 {bin_dir}/python3.12'
-        text = replace_once(text, r'^PYTHON_CANDIDATES=.*$', f'PYTHON_CANDIDATES={shlex.quote(candidates)}')
-        text = replace_once(text, r'^ROOT_PYTHON_CANDIDATES=.*$',
-                            f'ROOT_PYTHON_CANDIDATES={shlex.quote(candidates)}')
+        quoted_bin = shlex.quote(str(bin_dir))
+        podman_path = shlex.quote(str(tmp_path / 'podman-bin'))
+        candidates = shlex.quote(f'{bin_dir}/python3 {bin_dir}/python3.12')
         root_home = shlex.quote(str(tmp_path / 'root-home'))
-        text = replace_once(text, r'^system_root_home\(\) \{\n[\s\S]*?^\}',
-                            f'system_root_home() {{\n  printf "%s\\n" {root_home}\n}}')
         system_inputs = {
             'SYSTEM': system,
             'MACHINE': machine,
@@ -108,8 +134,23 @@ def box(tmp_path):
             'SYSCTL_D': tmp_path,
             'IN_CONTAINER': container,
         }
-        values = '\n'.join(f'  {key}={shlex.quote(str(value))}' for key, value in system_inputs.items())
-        text = replace_once(text, r'^system_inputs\(\) \{\n[\s\S]*?^\}', f'system_inputs() {{\n{values}\n}}')
+        # This fixture builds a separate installer. The production installer cannot select these inputs.
+        template = _INSTALL_SH_TEMPLATE if ROOT is _DEFAULT_ROOT else _build_install_sh_template(ROOT)
+        replacements = {
+            '__BOX_BIN__': quoted_bin,
+            '__BOX_PRIV__': quoted_bin,
+            '__BOX_PODMAN__': podman_path,
+            '__BOX_CANDIDATES__': candidates,
+            '__BOX_ROOT_HOME__': root_home,
+            '__BOX_SYSTEM__': shlex.quote(str(system_inputs['SYSTEM'])),
+            '__BOX_MACHINE__': shlex.quote(str(system_inputs['MACHINE'])),
+            '__BOX_OS_RELEASE__': shlex.quote(str(system_inputs['OS_RELEASE'])),
+            '__BOX_SUBIDS__': shlex.quote(str(system_inputs['SUBIDS'])),
+            '__BOX_USERNS__': shlex.quote(str(system_inputs['USERNS'])),
+            '__BOX_SYSCTL_D__': shlex.quote(str(system_inputs['SYSCTL_D'])),
+            '__BOX_IN_CONTAINER__': shlex.quote(str(system_inputs['IN_CONTAINER'])),
+        }
+        text = _PLACEHOLDER_RE.sub(lambda match: replacements[match.group(0)], template)
         if edit is not None:
             text = edit(text)
         script.parent.mkdir(parents=True, exist_ok=True)
@@ -119,8 +160,7 @@ def box(tmp_path):
     def run(*args, system='Linux', distro='debian', have=(), subids=True, apparmor=0, managers=True, container=0,
             others='', missing=(), answer=None, curl=None,
             machine='x86_64', script=None, extra_env=None, uid=1001, edit=None):
-        real_id = shlex.quote(shutil.which('id'))
-        (bin_dir / 'id').write_text(f'#!/bin/sh\n[ "$*" != -u ] || {{ echo {uid}; exit; }}\nexec {real_id} "$@"\n')
+        (bin_dir / 'id').write_text(f'#!/bin/sh\n[ "$*" != -u ] || {{ echo {uid}; exit; }}\nexec {_REAL_ID} "$@"\n')
         (bin_dir / 'id').chmod(0o755)
         for name in have:
             if name == 'python3':  # its version checks aren't calls worth recording
@@ -142,9 +182,8 @@ def box(tmp_path):
         (tmp_path / 'os-release').write_text(OS_RELEASE[distro])
         etc = tmp_path / 'etc'
         etc.mkdir(exist_ok=True)
-        user = subprocess.run(['id', '-un'], capture_output=True, text=True).stdout.strip()
         for f in ('subuid', 'subgid'):
-            (etc / f).write_text(others + (f'{user}:100000:65536\n' if subids else ''))
+            (etc / f).write_text(others + (f'{_CURRENT_USER}:100000:65536\n' if subids else ''))
         if apparmor is not None:
             (tmp_path / 'userns').write_text(f'{apparmor}\n')
         (tmp_path / 'home').mkdir(exist_ok=True)
@@ -184,8 +223,8 @@ def test_debian_gets_packages_then_python_from_uv(box):
     assert calls[0].startswith(f'sudo {box.tmp}/bin/env -i PATH=') and calls[1] == 'apt-get update -qq'
     assert 'apt-get install -y -qq podman uidmap' in calls
     assert 'uv python install 3.12' in calls
-    user = subprocess.run(['id', '-un'], capture_output=True, text=True).stdout.strip()
-    assert f'usermod --add-subuids 100000-165535 {user}' in calls and f'usermod --add-subgids 100000-165535 {user}' in calls
+    assert f'usermod --add-subuids 100000-165535 {_CURRENT_USER}' in calls
+    assert f'usermod --add-subgids 100000-165535 {_CURRENT_USER}' in calls
     assert any(c.startswith('git clone') for c in calls)
 
 
@@ -402,6 +441,37 @@ def test_the_whole_run_ends_with_setup_and_doctor(box):
     assert calls == [f'checkout-jail setup --from {checkout}', 'installed-jail doctor'] and 'done.' in result.stderr
 
 
+@pytest.mark.parametrize('asks', ["'--no-prompt'", '"--no-prompt"', '', "'--no-prompt-later'", "# not '--no-prompt' yet"])
+def test_yes_tells_setup_not_to_ask_when_it_knows_the_flag(box, asks):
+    """Also with a terminal there, which setup would otherwise ask on. An older checkout would fail on the flag."""
+    checkout = box.tmp / 'home/jail'
+    (checkout / 'bin').mkdir(parents=True)
+    (checkout / '.git').mkdir()
+    (checkout / 'containers').mkdir()
+    (checkout / 'containers/launcher.py').write_text(
+        (ROOT / 'containers/launcher.py').read_text().replace("'--no-prompt'", asks))
+    log = shlex.quote(str(box.tmp / 'calls.log'))
+    (checkout / 'bin/jail').write_text(f'#!/bin/sh\necho "checkout-jail $*" >> {log}\n')
+    (checkout / 'bin/jail').chmod(0o755)
+    install_doctor_stub(box)
+    result, calls = box('--yes', have=('python3', 'git', 'podman', 'newuidmap'), managers=False, answer='y')
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == f'checkout-jail setup --from {checkout}' + (' --no-prompt' if asks.strip('"\'') == '--no-prompt' else '')
+
+
+def test_setup_gets_the_terminal_to_ask_on_when_the_script_is_piped(box):
+    checkout = box.tmp / 'home/jail'
+    (checkout / 'bin').mkdir(parents=True)
+    (checkout / '.git').mkdir()
+    log = shlex.quote(str(box.tmp / 'calls.log'))
+    (checkout / 'bin/jail').write_text(f'#!/bin/sh\n[ -t 0 ] && echo "$* on a terminal" >> {log}\n')
+    (checkout / 'bin/jail').chmod(0o755)
+    install_doctor_stub(box)
+    result, calls = box(have=('python3', 'git', 'podman', 'newuidmap'), managers=False, answer='y')
+    assert result.returncode == 0, result.stderr
+    assert calls[0] == f'setup --from {checkout} on a terminal'
+
+
 def test_setup_requires_current_controller_for_doctor(box):
     checkout = box.tmp / 'home/jail'
     (checkout / 'bin').mkdir(parents=True)
@@ -545,9 +615,8 @@ def test_privileged_arguments_come_from_system_tools(box):
                         others='existing:100000:65536\n', edit=edit)
     assert result.returncode == 0, result.stderr
     assert not marker.exists()
-    user = subprocess.check_output(['/usr/bin/id', '-un'], text=True).strip()
-    assert f'usermod --add-subuids 196608-262143 {user}' in calls
-    assert f'usermod --add-subgids 196608-262143 {user}' in calls
+    assert f'usermod --add-subuids 196608-262143 {_CURRENT_USER}' in calls
+    assert f'usermod --add-subgids 196608-262143 {_CURRENT_USER}' in calls
 
 
 def test_bootstrap_ignores_inherited_tool_and_fixture_paths(box):

@@ -11,10 +11,12 @@ positive control: the same probe, from an ordinary Podman container, does reach 
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import socketserver
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -30,6 +32,14 @@ ALLOWED_PATH = '/rate_limit'
 DENIED_HOST = 'example.com'
 REVOCATION_HOST = 'jail-revocation.test'
 REVOCATION_PORT = 8443
+
+if str(HERE.parent / 'containers') not in sys.path:
+    sys.path.insert(0, str(HERE.parent / 'containers'))
+from launcher import project_target
+
+
+def opened_at(project):
+    return project_target(Path(project).resolve()) or '/workspace'
 
 
 def pytest_collection_modifyitems(config, items):
@@ -81,7 +91,7 @@ def parse_probe(r):
 def in_jail(project, *args, new=False, extra=()):
     """Run the probe in the project's Jail container (shared, or a --temp one with new=True)."""
     r = run('jail', 'exec', str(project), *(['--temp'] if new else []), *extra, '--',
-            'python3', '/workspace/.jail-probe.py', *args, timeout=600)
+            'python3', '.jail-probe.py', *args, timeout=600)
     return parse_probe(r)
 
 
@@ -104,14 +114,33 @@ def snapshot():
     return containers, networks
 
 
-def host_ip():
-    """This machine's address on its main interface (what a container would use to reach the host)."""
+def host_ip(port):
+    """This machine's address on its main interface (what a container would use to reach the host). On a Mac that
+    can be a VPN tunnel's address, which no container reaches, so there the first address is taken at which an
+    ordinary container reaches the listener on port."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         s.connect(('1.1.1.1', 53))
-        return s.getsockname()[0]
+        main = s.getsockname()[0]
+    except OSError:
+        if sys.platform != 'darwin':
+            raise
+        main = None  # no default route, as on an isolated network; a local interface can still be reached
     finally:
         s.close()
+    if sys.platform != 'darwin':
+        return main
+    own = re.findall(r'^\s+inet (\S+)', run('ifconfig', check=True).stdout, re.M)
+    candidates = [a for a in dict.fromkeys((main, *own)) if a and not a.startswith('127.')]
+    results = in_plain_container('connect-many', *(f'{a}:{port}' for a in candidates))['results']
+    reachable = [r['host'] for r in results if r['connected']]
+    assert reachable, f'control could not reach this host at any of {candidates}'
+    return reachable[0]
+
+
+def control_expected(host):
+    """Whether an ordinary container must reach this address. Nothing answers for cloud metadata on a Mac."""
+    return sys.platform != 'darwin' or host != '169.254.169.254'
 
 
 @pytest.fixture(scope='session')
@@ -225,8 +254,83 @@ def provider_profile(project):
 
 
 @pytest.fixture
+def network_profile(project):
+    """Maps the project to profile it-network, whose presets leave out GitHub and OpenAI. set_mode(mode, extra, hosts) changes its
+    network_mode, and adds profile settings and project hosts; an existing config.toml is put back afterwards."""
+    config = Path.home() / '.config/jail/config.toml'
+    before = config.read_bytes() if config.exists() else None
+    config.parent.mkdir(parents=True, exist_ok=True)
+
+    def set_mode(mode, extra='', hosts=()):
+        config.write_text(f'version = 1\n[profiles.it-network]\nnetwork = ["anthropic"]\nnetwork_mode = "{mode}"\n{extra}'
+                          f'[projects."{project}"]\nprofile = "it-network"\nallow_hosts = {json.dumps(list(hosts))}\n')
+    set_mode('open')
+    try:
+        yield project, names(project), set_mode
+    finally:
+        run('jail', 'stop', str(project))  # before its profile goes away
+        if before is None:
+            config.unlink()
+        else:
+            config.write_bytes(before)
+        shutil.rmtree(Path.home() / '.local/share/jail/net-logs' / names(project)['tag'], ignore_errors=True)
+
+
+@pytest.fixture
 def started(project):
     """The project's shared container, started through the real `jail claude` command."""
     r = run('jail', 'claude', str(project), timeout=600)
     assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
     return project, names(project)
+
+
+def _running_state(n):
+    info = [inspect(n[k]) for k in ('agent', 'relay', 'bridge')]
+    assert all(i and i['State']['Running'] for i in info), info
+    return [(i['Id'], i['State']['StartedAt']) for i in info]
+
+
+# Per module: the update tests' own Jail must find no other home's project running on the engine.
+@pytest.fixture(scope='module')
+def shared_project():
+    """A module-scoped git project containing the probe; its shared container is stopped at module end."""
+    path = Path.home() / 'jail-it' / f'shared-{uuid.uuid4().hex[:8]}'
+    path.mkdir(parents=True)
+    run('git', 'init', '-q', str(path), check=True)
+    (path / 'README.md').write_text('integration test project\n')
+    shutil.copy(HERE / 'probe.py', path / '.jail-probe.py')
+    yield path
+    run('jail', 'stop', str(path))
+    shutil.rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture(scope='module')
+def shared_started(shared_project):
+    """One shared container kept alive across read-only tests, verified intact before and after each use."""
+    r = run('jail', 'claude', str(shared_project), timeout=600)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
+    n = names(shared_project)
+    initial_state = _running_state(n)
+    initial_files = sorted(p.name for p in shared_project.iterdir())
+    return shared_project, n, initial_state, initial_files
+
+
+@pytest.fixture
+def ro_started(shared_started):
+    """Read-only view of the module's shared container with pre/post state invariants."""
+    project, n, initial_state, initial_files = shared_started
+    assert _running_state(n) == initial_state, 'shared_started container state changed before test'
+    assert sorted(p.name for p in project.iterdir()) == initial_files, 'shared_project contents changed before test'
+    try:
+        yield project, n
+    finally:
+        assert _running_state(n) == initial_state, 'shared_started container state changed during test'
+        assert sorted(p.name for p in project.iterdir()) == initial_files, 'shared_project contents changed during test'
+        pgrep = run('podman', 'exec', n['agent'], 'pgrep', '-f', '[/]opt/t3/t3 serve', timeout=30)
+        assert pgrep.returncode == 1, (
+            f'leftover t3 serve or pgrep error (rc={pgrep.returncode}): {pgrep.stdout} {pgrep.stderr}'
+        )
+        policy_file = Path.home() / '.local/share/jail/policy' / f"{n['tag']}.json"
+        if policy_file.exists():
+            policy = json.loads(policy_file.read_text())
+            assert not policy.get('denies'), f'leftover policy denies: {policy["denies"]}'

@@ -1,0 +1,35 @@
+# scripts/jail.ps1 and containers/windows.py on a real Windows host, in Windows PowerShell 5.1 and PowerShell 7. The
+# runner is Windows Server without a WSL distribution, so this doesn't qualify Windows 11 or WSL 2. Like ci.yml it
+# runs untrusted PR code, so it gets no secrets, a read-only token and pinned actions.
+name: windows
+
+on:
+  pull_request:
+    paths:
+      - "scripts/jail.ps1"
+      - "containers/windows.py"
+      - "integration/check_windows.py"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: windows-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  helpers:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: "3.12"
+      - name: The report and its checks, in both PowerShells
+        run: python integration/check_windows.py

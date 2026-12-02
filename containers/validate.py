@@ -17,20 +17,28 @@ from pathlib import Path
 import engine as engine_mod
 from podman import docker
 
+ROOT = Path(__file__).resolve().parents[1]
+
 # Files the images copy from containers/ (Containerfile: COPY containers/ /opt/agent-environment/); their
 # hashes tie each image to the snapshot it claims to be built from.
-TIED = ('codex_session.py', 'session.py', 'relay.py', 'github_broker.py', 'github_client.py')
-# What each image must provide, by build target (env: the shared project container; local: one-off).
-NEEDS = {
-    'env': [
-        '/opt/agent-environment/codex_session.py',
-        '/etc/codex/requirements.toml',
-        '/usr/sbin/sshd',
-    ],
-}
+TIED = ('codex_session.py', 'session.py', 'relay.py', 'github_broker.py', 'github_client.py', 't3_wrapper.py')
+TIED += ('gh-wrapper', 'codex-sshd.conf', 'codex-requirements.toml')
+# What every workload image must provide, whichever variant it is.
+NEEDS = [
+    '/opt/agent-environment/codex_session.py',
+    '/etc/codex/requirements.toml',
+    '/usr/sbin/sshd',
+]
+# A controller older than the variant list checks these, as its own setup does.
+BEFORE_VARIANTS = {'harnesses': ['claude', 'codex'], 'tools': [], 'modules': []}
+IMAGE_TIMEOUT = 360  # seconds: a cold start of the image, then the checks
 PROBE = r'''
-import hashlib, json, os, shutil, subprocess, sys
+import hashlib, json, os, shutil, subprocess, sys, time
 want = json.loads(sys.argv[1])
+# One budget for every program below, shorter than the engine call's own limit, so a hang is reported by name.
+deadline = time.monotonic() + want.get('seconds', 240)
+def limit(seconds):
+    return max(0.1, min(seconds, deadline - time.monotonic()))
 problems = [f'{p} is missing' for p in want['files'] if not os.path.exists(p)]
 for name, digest in want['hashes'].items():
     path = os.path.join(want.get('root', '/opt/agent-environment'), name)
@@ -68,17 +76,41 @@ if os.path.exists('/etc/codex/requirements.toml'):
         tomllib.loads(open('/etc/codex/requirements.toml').read())
     except tomllib.TOMLDecodeError as exc:
         problems.append(f'/etc/codex/requirements.toml does not parse: {exc}')
-for tool in ('claude', 'codex'):
+# Each Python library imports. In its own interpreter, which has no Jail module on its path.
+IMPORTS = """
+import importlib, json, sys
+failed = []
+for name in json.loads(sys.argv[1]):
+    try:
+        importlib.import_module(name)
+    except Exception as exc:
+        failed.append(f'Python cannot import {name}: {type(exc).__name__}: {exc}')
+print(json.dumps(failed))
+"""
+if want.get('modules'):
+    try:
+        run = subprocess.run([sys.executable, '-I', '-c', IMPORTS, json.dumps(want['modules'])],
+                             capture_output=True, text=True, timeout=limit(180))
+        if run.returncode:
+            problems.append(f'importing the Python libraries failed: {(run.stderr or run.stdout).strip()[-200:]}')
+        else:
+            problems += json.loads(run.stdout.strip().splitlines()[-1])
+    except subprocess.TimeoutExpired:
+        problems.append('importing the Python libraries timed out')
+# A tool is listed with the argument that shows it runs, when that isn't --version.
+for command in [*want.get('harnesses', ()), *want.get('tools', ())]:
+    tool, _, flag = command.partition(' ')
+    flag = flag or '--version'
     found = shutil.which(tool)
     if not found:
         problems.append(f'{tool} is not on PATH')
         continue
     try:
-        run = subprocess.run([found, '--version'], capture_output=True, text=True, timeout=60)
+        run = subprocess.run([found, flag], capture_output=True, text=True, timeout=limit(60))
         if run.returncode:
-            problems.append(f'{tool} --version failed: {(run.stderr or run.stdout).strip()[-200:]}')
+            problems.append(f'{tool} {flag} failed: {(run.stderr or run.stdout).strip()[-200:]}')
     except subprocess.TimeoutExpired:
-        problems.append(f'{tool} --version timed out')
+        problems.append(f'{tool} {flag} timed out')
 print(json.dumps(problems))
 '''
 
@@ -105,34 +137,49 @@ def controller(root):
     return problems
 
 
+def tied(root):
+    """{file: digest} an image of this controller must hold. An older controller may lack some."""
+    files = {n: Path(root) / 'containers' / n for n in TIED}
+    return {n: hashlib.sha256(f.read_bytes()).hexdigest() for n, f in files.items() if f.is_file()}
+
+
 def image(tag, kind, root):
-    """The candidate image starts with no network, holds what its build target needs, matches the staged
-    snapshot's files, and its claude and codex run."""
+    """The candidate image starts with no network, holds what its variant lists in build-images.json, matches the
+    staged snapshot's files, and its harnesses run."""
+    images = json.loads((Path(root) / 'containers/build-images.json').read_text())
+    variant = images['variants'][kind] if 'variants' in images else BEFORE_VARIANTS
     want = {
-        'files': NEEDS[kind],
-        'hashes': {n: hashlib.sha256((Path(root) / 'containers' / n).read_bytes()).hexdigest() for n in TIED},
+        'files': NEEDS,
+        'harnesses': variant['harnesses'],
+        'tools': variant['tools'],
+        'modules': variant['modules'],
+        'hashes': tied(root),
     }
     # The runtime's own restrictions: no network, read-only root, no capabilities, no privilege gain, and
     # your user (docker() adds --userns=keep-id), so a check that passes here also holds when Jail runs it.
-    run = engine_mod.default_engine(runner=docker).run(
-        'run',
-        '--rm',
-        '--network=none',
-        '--read-only',
-        '--cap-drop=ALL',
-        '--security-opt=no-new-privileges',
-        f'--user={os.getuid()}:{os.getgid()}',
-        '--tmpfs=/tmp',
-        '--env=HOME=/tmp',
-        '--entrypoint',
-        '/opt/venv/bin/python',
-        tag,
-        '-I',
-        '-c',
-        PROBE,
-        json.dumps(want),
-        check=False,
-    )
+    try:
+        run = engine_mod.default_engine(runner=docker).run(
+            'run',
+            '--rm',
+            '--network=none',
+            '--read-only',
+            '--cap-drop=ALL',
+            '--security-opt=no-new-privileges',
+            f'--user={os.getuid()}:{os.getgid()}',
+            '--tmpfs=/tmp',
+            '--env=HOME=/tmp',
+            '--entrypoint',
+            '/opt/venv/bin/python',
+            tag,
+            '-I',
+            '-c',
+            PROBE,
+            json.dumps(want),
+            check=False,
+            timeout=IMAGE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return [f'{tag}: the check did not finish in {IMAGE_TIMEOUT} seconds']
     if run.returncode:
         return [f'{tag} did not start: {(run.stderr or run.stdout or "").strip()[-300:]}']
     try:

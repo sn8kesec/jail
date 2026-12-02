@@ -31,7 +31,9 @@ import stat
 import tempfile
 import tomllib
 import uuid
+from datetime import date
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import policy
 from paths import config_dir
@@ -40,6 +42,12 @@ VERSION = 1
 PROFILE_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}')
 RESOURCE_KEYS = ('reserve_gib', 'pids', 'min_vm_cpus', 'min_vm_gib')
 PRIVACY = ('standard', 'strict')
+NETWORK_MODES = ('relay', 'open', 'none')
+IMAGES = ('env', 'lean', 'dev')  # the official images (install.VARIANTS)
+TEMPLATES_FILE = Path(__file__).resolve().parents[1] / 'profiles' / 'templates.json'
+PROVIDERS_FILE = TEMPLATES_FILE.with_name('providers.json')
+# What a template may set: nothing tied to one machine or account (a GitHub App, a provider file, a CA, a pin).
+TEMPLATE_KEYS = ('privacy', 'network', 'network_mode', 'network_strict')
 
 
 def path():
@@ -82,6 +90,17 @@ def workspace_id(value):
         return None
 
 
+def configured_hosts(value, where):
+    if value is None:
+        return None
+    if not isinstance(value, list) or not all(isinstance(h, str) for h in value):
+        fail(f'{where} allow_hosts must be a list of host names, such as ["api.example.com"]')
+    try:
+        return [':'.join(map(str, policy.host_port(h))).removesuffix(':443') for h in value]
+    except ValueError as exc:
+        fail(f'{where} allow_hosts: {exc}')
+
+
 def validate(data):
     """The checked configuration: {'resources', 'default', 'profiles', 'projects'}."""
     only(data, ('version', 'host', 'defaults', 'profiles', 'projects'), 'the top level:')
@@ -92,6 +111,12 @@ def validate(data):
     resources = host.get('resources', {})
     only(resources, RESOURCE_KEYS, '[host] resources:')
     resources = {k: number(v, f'[host] resources.{k}') for k, v in resources.items()}
+
+    def image(table, where):
+        if table.get('image') not in (None, *IMAGES):
+            fail(f'{where} image must be one of {", ".join(IMAGES)}')
+        return table.get('image')
+
     for section in ('profiles', 'projects'):
         if not isinstance(data.get(section, {}), dict):
             fail(f'{section} must be a table of tables')
@@ -100,7 +125,23 @@ def validate(data):
         where = f'[profiles.{name}]'
         if not PROFILE_NAME.fullmatch(name):
             fail(f'{where}: invalid profile name')
-        only(table, ('privacy', 'codex', 'network', 'github_app', 'provider_env', 'ca_file', 'managed_settings'), where)
+        only(
+            table,
+            (
+                'privacy',
+                'codex',
+                'network',
+                'network_mode',
+                'network_strict',
+                'allow_hosts',
+                'github_app',
+                'provider_env',
+                'ca_file',
+                'managed_settings',
+                'image',
+            ),
+            where,
+        )
         privacy = table.get('privacy')
         if privacy is not None and privacy not in PRIVACY:
             fail(f'{where} privacy must be "standard" or "strict"')
@@ -111,12 +152,22 @@ def validate(data):
             fail(f'{where} codex.chatgpt_workspace must be a ChatGPT workspace ID')
         network = table.get('network')
         if network is not None:
-            if not isinstance(network, list) or not network or not all(isinstance(n, str) for n in network):
+            if not isinstance(network, list) or not all(isinstance(n, str) for n in network):
                 fail(f'{where} network must be a list of preset names, such as ["default", "github-extended"]')
+            if not network and not table.get('allow_hosts'):
+                fail(f'{where} network must be a list with a preset, unless allow_hosts lists a host')
             try:
                 network = policy.preset_names(network)
             except ValueError as exc:
                 fail(f'{where} network: {exc}')
+        mode = table.get('network_mode')
+        if mode is not None and mode not in NETWORK_MODES:
+            fail(f'{where} network_mode must be "relay", "open" or "none"')
+        strict = table.get('network_strict')
+        if strict is not None and type(strict) is not bool:
+            fail(f'{where} network_strict must be true or false')
+        if strict and mode == 'open':
+            fail(f'{where} network_strict allows listed hosts only, so network_mode cannot be "open"')
         app = table.get('github_app')
         if app is not None and (not isinstance(app, str) or not PROFILE_NAME.fullmatch(app)):
             fail(f'{where} github_app must be the name of an App from jail github configure --app')
@@ -131,7 +182,11 @@ def validate(data):
             'privacy': privacy,
             'workspace': workspace_id(workspace) if workspace else None,
             'network': network,
+            'network_mode': mode,
+            'network_strict': strict,
+            'allow_hosts': configured_hosts(table.get('allow_hosts'), where),
             'github_app': app,
+            'image': image(table, where),
             'provider_env': files.get('provider_env'),
             'ca_file': files.get('ca_file'),
             'managed_settings': files.get('managed_settings'),
@@ -148,21 +203,14 @@ def validate(data):
     projects = {}
     for text, table in data.get('projects', {}).items():
         where = f'[projects."{text}"]'
-        only(table, ('profile', 'allow_hosts'), where)
+        only(table, ('profile', 'allow_hosts', 'image'), where)
         key = project_key(text)
         if key in projects:
             fail(f'{where} names the same project as another [projects] entry')
-        hosts = table.get('allow_hosts')
-        if hosts is not None:
-            if not isinstance(hosts, list) or not all(isinstance(h, str) for h in hosts):
-                fail(f'{where} allow_hosts must be a list of host names, such as ["api.example.com"]')
-            try:
-                hosts = [':'.join(map(str, policy.host_port(h))).removesuffix(':443') for h in hosts]
-            except ValueError as exc:
-                fail(f'{where} allow_hosts: {exc}')
         projects[key] = {
             'profile': known(table['profile'], f'{where} profile') if 'profile' in table else None,
-            'allow_hosts': hosts,
+            'allow_hosts': configured_hosts(table.get('allow_hosts'), where),
+            'image': image(table, where),
         }
     return {'resources': resources, 'default': default, 'profiles': profiles, 'projects': projects}
 
@@ -217,7 +265,7 @@ def check_managed_settings(data, where):
     """Refuse a managed_settings file Claude Code couldn't read as a policy: it must be a strict JSON object
     (Python's parser alone would accept NaN and Infinity, which Claude Code refuses)."""
     try:
-        value = json.loads(data, parse_constant=_strict_constant)
+        value = json.loads(data.decode('utf-8'), parse_constant=_strict_constant)
     except (UnicodeDecodeError, ValueError):
         value = None
     if not isinstance(value, dict):
@@ -233,27 +281,27 @@ def refuse_writable_managed_settings(path, project, where):
         raise ValueError(f'{where}: is inside the project, where the agent could change it; keep it outside')
 
 
-UNSET = {
-    'privacy': None,
-    'workspace': None,
-    'network': None,
-    'github_app': None,
-    'provider_env': None,
-    'ca_file': None,
-    'managed_settings': None,
-}
+UNSET = dict.fromkeys(
+    (
+        'privacy',
+        'workspace',
+        'network',
+        'network_mode',
+        'network_strict',
+        'allow_hosts',
+        'github_app',
+        'provider_env',
+        'ca_file',
+        'managed_settings',
+        'image',
+    )
+)
 
 
 def profile_settings(profile):
-    """{'privacy', 'workspace', 'network', 'github_app', 'provider_env', 'ca_file', 'managed_settings'} for a
-    profile; None values when unset or unconfigured."""
+    """A profile's settings, with None for each unset field."""
     config = load()
     return (config or {}).get('profiles', {}).get(profile, UNSET)
-
-
-def network(profile):
-    """The profile's network presets (expanded), or None for the reviewed default set."""
-    return profile_settings(profile)['network']
 
 
 def github_app(profile):
@@ -265,6 +313,22 @@ def allow_hosts(project):
     """Extra hosts for the project's shared container from [projects], or None when the file doesn't set them."""
     entry = (load() or {}).get('projects', {}).get(normal(project))
     return entry['allow_hosts'] if entry else None
+
+
+def network_mode(profile):
+    """How the profile's containers reach the network: 'relay' unless it says otherwise."""
+    return profile_settings(profile)['network_mode'] or 'relay'
+
+
+def network_strict(profile):
+    """Whether the profile's containers reach only its own presets and hosts, with no other source added."""
+    return bool(profile_settings(profile)['network_strict'])
+
+
+def image(project, profile):
+    """The official image a project starts with when it has no saved choice, or None when the file doesn't set one."""
+    entry = (load() or {}).get('projects', {}).get(normal(project)) or {}
+    return entry.get('image') or profile_settings(profile)['image']
 
 
 def strict_privacy(profile):
@@ -285,8 +349,9 @@ def quoted(text):
     return json.dumps(str(text), ensure_ascii=False).replace('\x7f', '\\u007F')
 
 
-def edit(change):
-    """Apply change(text) -> new text to config.toml under the lock; the result must validate."""
+def edit(change, create=False):
+    """Apply change(text) -> new text to config.toml under the lock; the result must validate. With create, only a file
+    that isn't there yet is written."""
     file = path()
     folder = file.parent
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -313,7 +378,11 @@ def edit(change):
                 stream.flush()
                 os.fsync(stream.fileno())
             os.chmod(temp, 0o600)
-            os.replace(temp, file)
+            if create:
+                os.link(temp, file)  # unlike a replace, never over a file an editor made meanwhile
+                os.unlink(temp)
+            else:
+                os.replace(temp, file)
         except BaseException:
             Path(temp).unlink(missing_ok=True)
             raise
@@ -327,14 +396,208 @@ def table_header(kind, key):
     return re.compile(rf'^[ \t]*\[[ \t]*{kind}[ \t]*\.[ \t]*(?:{"|".join(names)})[ \t]*\][ \t]*(?:#.*)?$', re.M)
 
 
-def add_profile(name):
+def one_line(text):
+    """Whether a catalog's text can be printed to a terminal as is: no line break or control character."""
+    return isinstance(text, str) and bool(text.strip()) and text == text.strip() and text.isprintable()
+
+
+def catalog(file, kind, bad):
+    """The entries of a JSON file that ships with Jail, under kind, parsed as strictly as config.toml."""
+
+    def no_repeats(pairs):
+        # JSON keeps the last of two equal keys; here, as in config.toml, a repeated key is an error.
+        table = dict(pairs)
+        if len(table) != len(pairs):
+            raise ValueError('a key is repeated')
+        return table
+
+    try:
+        data = json.loads(file.read_text(), object_pairs_hook=no_repeats)
+    except (OSError, ValueError) as exc:
+        bad(f'cannot be read ({exc})')
+    if not isinstance(data, dict) or type(data.get('schema')) is not int or data['schema'] != 1:
+        bad(f'must be an object with schema 1 and a {kind} object')
+    if not isinstance(data.get(kind), dict):
+        bad(f'must be an object with schema 1 and a {kind} object')
+    for key in data:
+        if key not in ('schema', 'about', kind):
+            bad(f'unknown key {key}')
+    for name in data[kind]:
+        if not PROFILE_NAME.fullmatch(name):
+            bad(f'invalid {kind.removesuffix("s")} name {name!r}')
+    return data[kind]
+
+
+def templates():
+    """The reviewed profile templates, {name: {'name', 'about', 'risk', 'settings'}} in the file's order. Each template's
+    settings must be ones a [profiles] table accepts."""
+
+    def bad(message):
+        raise ValueError(f'{TEMPLATES_FILE}: {message}')
+
+    found = {}
+    for name, entry in catalog(TEMPLATES_FILE, 'templates', bad).items():
+        if not isinstance(entry, dict) or set(entry) != {'about', 'risk', 'settings'}:
+            bad(f'template {name} must have about, risk and settings, and nothing else')
+        for key in ('about', 'risk'):
+            if not one_line(entry[key]):
+                bad(f'template {name} {key} must be one line of text')
+        settings = entry['settings']
+        if not isinstance(settings, dict) or not settings:
+            bad(f'template {name} settings must be a table with at least one setting')
+        for key, value in settings.items():
+            if key not in TEMPLATE_KEYS:
+                bad(f'template {name} may not set {key}; a template sets only {", ".join(TEMPLATE_KEYS)}')
+            # The shapes setting_line writes. A null would pass validate() as "unset" and write nothing.
+            if not isinstance(value, (str, bool)) and not (
+                isinstance(value, list) and all(isinstance(v, str) for v in value)
+            ):
+                bad(f'template {name} {key} must be a string, true, false or a list of strings')
+        try:
+            validate({'version': VERSION, 'profiles': {name: settings}})
+        except ValueError as exc:
+            bad(f'template {name}: {str(exc).removeprefix(f"{path()}: ")}')
+        found[name] = {'name': name, 'about': entry['about'], 'risk': entry['risk'], 'settings': settings}
+    return found
+
+
+def template(name):
+    """One template by name, read and checked once; an unknown name is an error that says where to look."""
+    found = templates()
+    if name not in found:
+        raise ValueError(f'no profile template named {name!r}; see: jail profile templates')
+    return found[name]
+
+
+def providers():
+    """The reviewed provider presets, {name: entry} in the file's order. Each has only public facts: hosts, variable
+    names with placeholders, and the provider's public addresses."""
+    import session
+
+    def bad(message):
+        raise ValueError(f'{PROVIDERS_FILE}: {message}')
+
+    def address(where, url, hosts):
+        try:
+            parts = urlsplit(url) if one_line(url) and ' ' not in url else None
+            good = parts and parts.scheme == 'https' and parts.netloc == parts.hostname and parts.hostname in hosts
+        except ValueError:
+            good = False
+        if not good or '?' in url or '#' in url:
+            bad(f'{where} must be an https address on one of its hosts')
+
+    found = {}
+    for name, entry in catalog(PROVIDERS_FILE, 'providers', bad).items():
+        where = f'provider {name}'
+        needed = {'about', 'hosts', 'env', 'guides', 'read'}
+        if not isinstance(entry, dict) or not needed <= set(entry) <= needed | {'codex_base_url'}:
+            bad(f'{where} must have about, hosts, env, guides and read, and nothing else but codex_base_url')
+        if not one_line(entry['about']):
+            bad(f'{where} about must be one line of text')
+        try:
+            date.fromisoformat(entry['read'])
+        except (TypeError, ValueError):
+            bad(f'{where} read must be a date')
+        hosts = entry['hosts']
+        if not isinstance(hosts, list) or not hosts or not all(isinstance(h, str) for h in hosts):
+            bad(f'{where} hosts must be a list of hostnames')
+        for host in hosts:
+            try:
+                normal_form = policy.host_port(host) == (host, 443)
+            except ValueError as exc:
+                bad(f'{where} hosts: {exc}')
+            if not normal_form:
+                bad(f'{where} hosts: {host} must be a lowercase hostname without a port')
+        env, guides, codex = entry['env'], entry['guides'], entry.get('codex_base_url')
+        if not isinstance(guides, dict) or set(guides) != {'claude', *(['codex'] if 'codex_base_url' in entry else [])}:
+            bad(f'{where} must have a claude guide, and a codex one only with codex_base_url')
+        for url in guides.values():
+            if not one_line(url) or ' ' in url or not url.startswith('https://'):
+                bad(f'{where} guides must be https addresses')
+        # Without its address, Claude Code sends the provider's key to Anthropic.
+        if not isinstance(env, dict) or not {'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'} <= set(env):
+            bad(f'{where} env needs ANTHROPIC_BASE_URL and ANTHROPIC_AUTH_TOKEN')
+        for key, value in env.items():
+            if key not in session.PROVIDER_KEYS or key == 'GH_TOKEN':
+                bad(f'{where} env may not name {key}')
+            if key == 'ANTHROPIC_BASE_URL':
+                address(f'{where} {key}', value, hosts)
+            elif (key, value) != ('ANTHROPIC_API_KEY', '') and not session.placeholder(value):
+                bad(f'{where} env {key} must be a placeholder in angle brackets')
+        if 'codex_base_url' in entry:
+            address(f'{where} codex_base_url', codex, hosts)
+        found[name] = {'name': name, **entry}
+    return found
+
+
+def provider(name):
+    """One provider preset by name, read and checked once."""
+    found = providers()
+    if name not in found:
+        raise ValueError(f'no provider preset named {name!r}; see: jail profile providers')
+    return found[name]
+
+
+def with_provider(profile, chosen, preset):
+    """What a template, or none, becomes for a profile that uses one provider: ordinary settings, as in template(). A
+    strict profile means one provider, so its presets go."""
+    if not PROFILE_NAME.fullmatch(profile) or profile == 'default':
+        raise ValueError(f'{profile!r} is not a profile name you can create')
+    settings = dict(chosen['settings']) if chosen else {}
+    if settings.get('network_mode') == 'none':
+        raise ValueError(f'{chosen["name"]} reaches no model provider; leave out --provider')
+    if settings.get('network_strict'):
+        settings['network'] = []
+    settings.update(allow_hosts=list(preset['hosts']), provider_env=key_file(profile))
+    validate({'version': VERSION, 'profiles': {profile: settings}})
+    replaced = ' (its network replaced)' if settings.get('network_strict') else ''
+    source = f'{chosen["name"]} template{replaced} and the ' if chosen else ''
+    return {
+        'settings': settings,
+        'source': f'{source}{preset["name"]} provider preset',
+        'see': 'jail profile providers',
+    }
+
+
+def key_file(profile):
+    return f'~/secure/{profile}.json'
+
+
+def setting_line(key, value):
+    """key = value as a TOML line, for the shapes a template's settings take: a string, a boolean or a list of
+    strings."""
+    if isinstance(value, bool):
+        return f'{key} = {str(value).lower()}\n'
+    if isinstance(value, str):
+        return f'{key} = {quoted(value)}\n'
+    return f'{key} = [{", ".join(quoted(v) for v in value)}]\n'
+
+
+def profile_table(name, chosen=None):
+    body = ''
+    if chosen is not None:
+        source = chosen.get('source') or f'{chosen["name"]} template'
+        body = f'# From the {source} ({chosen.get("see", "jail profile templates")}).\n'
+        body += ''.join(setting_line(key, value) for key, value in chosen['settings'].items())
+    return f'\n\n[profiles.{quoted(name)}]\n{body}'
+
+
+def start_with(name, chosen):
+    """Create config.toml with one profile, from a template, as the default. Never changes a file already there."""
+    table = profile_table(name, chosen)
+    edit(lambda text: f'{text}\n[defaults]\nprofile = {quoted(name)}{table}', create=True)
+
+
+def add_profile(name, chosen=None):
+    """Add [profiles.name]: empty, or with the settings of chosen, a template from template(), written out so
+    you can read and edit them. The caller resolves the template before it creates anything."""
     if not PROFILE_NAME.fullmatch(name) or name == 'default':
         raise ValueError(f'{name!r} is not a profile name you can create')
 
     def change(text):
         if name in (tomllib.loads(text).get('profiles') or {}):
             raise ValueError(f'profile {name} is already in {path()}')
-        return text.rstrip('\n') + f'\n\n[profiles.{quoted(name)}]\n'
+        return text.rstrip('\n') + profile_table(name, chosen)
 
     edit(change)
 

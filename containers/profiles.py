@@ -124,6 +124,7 @@ def host_config_lock():
 QUIET_TRAFFIC = ('DISABLE_ERROR_REPORTING', 'DISABLE_AUTOUPDATER', 'DISABLE_BUG_COMMAND')
 
 
+MANAGED_PROXY = 'JAIL_MANAGED_PROXY'
 BLANKET = 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC'
 
 
@@ -165,8 +166,10 @@ def reconcile_privacy(env, remote, strict=None):
         env['JAIL_MANAGED_FLAG'] = '1'
 
 
-def configure_claude(home, remote=False, strict=None):
-    """Route Claude Code through the relay; Desktop SSH sessions read the proxy from settings.
+def configure_claude(home, remote=False, strict=None, relay=True):
+    """Route Claude Code through the relay; Desktop SSH sessions read the proxy from settings. Without a relay
+    (network_mode = "none") the values Jail recorded as its own (JAIL_MANAGED_PROXY) are taken out again. Returns the
+    proxy variables that still name the relay then: yours, or from before Jail kept that record.
 
     Default: error reports, auto-updates and /bug stay off, but usage telemetry and feature flags are on,
     because account plugin sync (your skills) and Remote Control need them. Claude Code's telemetry
@@ -186,10 +189,22 @@ def configure_claude(home, remote=False, strict=None):
     reconcile_privacy(
         env, remote, strict
     )  # before the proxy update: it tells a profile Jail configured before from a new one
-    env.update(HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY, NO_PROXY='localhost,127.0.0.1')
+    proxy = dict(HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY, NO_PROXY='localhost,127.0.0.1')
+    recorded = str(env.pop(MANAGED_PROXY, '')).split(',')
+    # A value that was already there is Jail's only if it is on record.
+    managed = [k for k, v in proxy.items() if env.get(k) != v or k in recorded]
+    if relay:
+        env.update(proxy)
+        if managed:
+            env[MANAGED_PROXY] = ','.join(managed)
+    else:
+        for key in managed:
+            if env.get(key) == proxy[key]:
+                del env[key]
     for key in QUIET_TRAFFIC:
         env.setdefault(key, '1')
     write_profile(home, '.claude/settings.json', json.dumps(data, indent=2) + '\n')
+    return [] if relay else [k for k, v in proxy.items() if v == PROXY and env.get(k) == v]
 
 
 BROKER_HOMES = 'broker-homes'

@@ -26,7 +26,7 @@ Run the integration suite on a disposable Ubuntu 24.04 VM as a regular user with
 JAIL_INTEGRATION=1 python -m pytest integration
 ```
 
-The suite starts real containers and makes test network requests, without requiring provider sign-ins. See [the integration workflow](.github/workflows/integration.yml) for the exact CI environment and [Verification](VERIFICATION.md) for what the suite checks.
+The suite starts real containers and makes test network requests, without requiring provider sign-ins. See [the integration workflow](.github/workflows/integration.yml) for the exact CI environment and [Verification](VERIFICATION.md) for what the suite checks. The same steps on a Debian 12 VM are the [Debian 12 qualification](VERIFICATION.md#qualifying-debian-12).
 
 ## Editing the wiki
 

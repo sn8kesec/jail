@@ -516,6 +516,8 @@ def test_replacement_rechecks_a_project_input_after_its_previous_container_stops
             os.mkfifo(project / 'unsafe')
         if args[:2] == ('ps', '-q') and events and stop_result != 'still running':
             pass
+        elif args[0] in ('system', 'info'):
+            pass  # which engine this is; unknown here
         elif args[:2] == ('network', 'create'):
             networks.add(args[-1])
         elif args[:2] == ('network', 'inspect'):
@@ -717,5 +719,5 @@ def test_shared_start_rejects_a_symlinked_project_dir_below_a_symlinked_home(jai
     jail.paths.validate_state_root()
     assert jail.paths.state_path_symlink(base) == base
     with pytest.raises(ValueError, match='Jail state path must not contain symlinks'):
-        env.start_locked(project, state, (), None, 'default', False, True, None, (), None, previous={})
+        env.start_locked(project, state, (), None, 'default', False, True, None, (), None, previous={}, mode='relay')
     assert list(target.iterdir()) == []

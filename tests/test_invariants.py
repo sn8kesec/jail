@@ -68,17 +68,20 @@ def seed_host_credentials(monkeypatch):
     sock = home / 'agent.sock'
     sock.write_text('')
     for var in ('GH_TOKEN', 'GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'AWS_SECRET_ACCESS_KEY',
-                'CLAUDE_CODE_OAUTH_TOKEN'):
+                'CLAUDE_CODE_OAUTH_TOKEN', 'XAI_API_KEY',
+                'GEMINI_API_KEY', 'CURSOR_API_KEY'):
         monkeypatch.setenv(var, SECRET)
     monkeypatch.setenv('SSH_AUTH_SOCK', str(sock))
 
 
-def start_shared(tmp_path, monkeypatch, broker=None, files=None, cleanup_failure=False):
+def start_shared(tmp_path, monkeypatch, broker=None, files=None, cleanup_failure=False, opened=None, info=None):
     """Start the shared container against a fake engine, all the way to the SSH alias (with the GitHub broker
     at that address when given, and those provider files).
 
     Returns (env, project, state, agent_run, every_engine_call)."""
     env = module('jail_env', monkeypatch)
+    if opened is not None:
+        monkeypatch.setattr(env, 'opened_at', lambda p: opened)
     project = tmp_path / 'work/repo'
     (project / '.git').mkdir(parents=True)
     state = Path.home() / '.local/share/jail/env-projects'
@@ -92,6 +95,8 @@ def start_shared(tmp_path, monkeypatch, broker=None, files=None, cleanup_failure
     def docker(*args, check=True, **kw):
         calls.append(args)
         out = json.dumps([{'subnets': [{'subnet': '10.89.0.0/24'}]}]) if args[:2] == ('network', 'inspect') else ''
+        if info and args[:1] == ('info',):
+            out = json.dumps(info)
         return subprocess.CompletedProcess(args, 0, stdout=out, stderr='')
 
     def inspect(n):
@@ -199,7 +204,16 @@ def test_1_agent_container_is_rootless_read_only_and_unprivileged(tmp_path, monk
     assert not privilege_problems(run)
     assert run[run.index('--user') + 1] == f'{os.getuid()}:{os.getgid()}'
     writable = {target for _, target, ro in mounts_of(run) if not ro}
-    assert writable <= {'/workspace', '/home/agent', '/home/agent/.t3', env.opened_at(project)}, writable
+    opened = env.opened_at(project)
+    assert writable == {'/home/agent', '/home/agent/.t3', opened}, writable
+    # Exercise both a non-reserved host path and the /workspace fallback explicitly so Linux CI
+    # (where tmp_path is under /tmp) proves ordinary shared containers do not duplicate /workspace.
+    _, _, _, host_path_run, _ = start_shared(tmp_path / 'host-path', monkeypatch, opened='/Users/example/my project')
+    host_writable = {target for _, target, ro in mounts_of(host_path_run) if not ro}
+    assert host_writable == {'/home/agent', '/home/agent/.t3', '/Users/example/my project'}, host_writable
+    _, _, _, fallback_run, _ = start_shared(tmp_path / 'fallback', monkeypatch, opened='/workspace')
+    fallback_writable = {target for _, target, ro in mounts_of(fallback_run) if not ro}
+    assert fallback_writable == {'/home/agent', '/home/agent/.t3', '/workspace'}, fallback_writable
     tmpfs = list(option_values(run, '--tmpfs'))
     assert tmpfs and all('nosuid' in t and 'nodev' in t for t in tmpfs)
     for tool in ('claude', 'codex'):  # the arguments a --temp launch actually runs
@@ -230,12 +244,14 @@ def test_2_nothing_reaches_the_container_implicitly(tmp_path, monkeypatch):
                 assert SECRET not in path.read_text(errors='ignore'), f'credential copied into {path}'
     passed = {value.partition('=')[0] for value in option_values(run, '-e', '--env')}
     assert not passed & {'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY',
-                         'AWS_SECRET_ACCESS_KEY', 'CLAUDE_CODE_OAUTH_TOKEN'}
+                         'AWS_SECRET_ACCESS_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'XAI_API_KEY',
+                'GEMINI_API_KEY', 'CURSOR_API_KEY'}
     launcher, _, service = one_off_agent(tmp_path, monkeypatch)
     assert SECRET not in json.dumps(service)
     environment = service.get('environment', {})
     names = environment.keys() if isinstance(environment, dict) else [e.split('=')[0] for e in environment]
-    assert not set(names) & {'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY'}
+    assert not set(names) & {'SSH_AUTH_SOCK', 'GH_TOKEN', 'GITHUB_TOKEN', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'XAI_API_KEY',
+                'GEMINI_API_KEY', 'CURSOR_API_KEY'}
     for m in service.get('volumes', []):
         if isinstance(m, dict) and m.get('type') == 'bind':
             s = Path(m['source']).expanduser().resolve()
@@ -362,6 +378,9 @@ def test_5_codex_managed_requirements_apply_to_the_shared_container(tmp_path, mo
     req = tomllib.loads((ROOT / 'containers/codex-requirements.toml').read_text())
     assert set(req['allowed_sandbox_modes']) <= {'read-only', 'workspace-write'}
     assert req['allowed_approval_policies'] == ['on-request']
+    assert req['allowed_approvals_reviewers'] == ['user']
+    profile = tomllib.loads((ROOT / 'profiles/codex/config.toml').read_text())
+    assert profile['approvals_reviewer'] == 'user'
 
 
 @pytest.mark.parametrize('preflight_rc,starts_sshd', [(1, False), (0, True)])

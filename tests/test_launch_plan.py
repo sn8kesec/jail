@@ -207,7 +207,7 @@ def test_setup_builds_the_one_jail_image_from_the_staged_snapshot(monkeypatch, t
     monkeypatch.setattr(launcher.validate,'candidate',lambda root,tags:[])
     monkeypatch.setattr(launcher,'switch_controller',lambda name:[])
     monkeypatch.setattr(launcher,'docker',lambda *a,**k:launcher.subprocess.CompletedProcess(a,0,stdout='sha256:x\n'))
-    assert launcher.setup(type('A',(),{})())==0
+    assert launcher.setup(type('A',(),{'no_prompt':True})())==0
     assert path_edits == ([] if bootstrap_bin_on_path else [tmp_path])
     assert 'JAIL_BOOTSTRAP_BIN_ON_PATH' not in os.environ
     # Images come from the staged snapshot, never from the checkout, under one install attempt's tags.
@@ -256,9 +256,10 @@ def test_one_off_launch_applies_the_profile_limits(fake_engine,project,monkeypat
     """A --temp container gets the profile's memory and process limits, and no CPU limit."""
     fake_engine.reply(stdout=podman_info(4,8))
     monkeypatch.setattr(launcher,'engine',lambda:None);monkeypatch.setattr(launcher,'ensure_image',lambda image:None)
+    monkeypatch.setattr(importlib.import_module('policy'),'pin_engine',lambda engine:('mac',None))
     # The engine answers every call with podman info here, so the check of running mounts is skipped.
     monkeypatch.setattr(launcher,'launch_gate',lambda sources,docker:open(os.devnull))
-    monkeypatch.setattr(launcher,'start_relay',lambda session,project,profile=None:('10.0.0.2','10.0.0.254'));monkeypatch.setattr(launcher,'stop_relay',lambda session:None)
+    monkeypatch.setattr(launcher,'start_relay',lambda session,project,profile=None,mode='relay',strict=False:('10.0.0.2','10.0.0.254'));monkeypatch.setattr(launcher,'stop_relay',lambda session:None)
     seen={}
     class Child:
         def __init__(self,command,**kw):seen['command']=command
@@ -286,7 +287,7 @@ def one_off(launcher,monkeypatch,project,*flags,fail_relay=False,calls=None):
         seen['plan']=doc;seen['argv']=real(doc,name,extra)
         return seen['argv']
     monkeypatch.setattr(launcher,'run_args',capture)
-    def start(session,project,profile=None):
+    def start(session,project,profile=None,mode='relay',strict=False):
         calls.append(('start',session))
         if fail_relay:raise ValueError('relay failed')
         return '10.89.0.2','10.89.0.254'
@@ -319,7 +320,7 @@ def test_none_and_unrestricted_are_explicit_and_unrestricted_says_so(project,mon
     code,doc,calls=one_off(launcher,monkeypatch,project,'--network','unrestricted')
     assert calls==[] and 'networks' not in doc and 'HTTPS_PROXY' not in doc['services']['agent']['environment']
     assert 'bypassing the relay allowlist' in capsys.readouterr().err
-    with pytest.raises(ValueError,match='relay, none or unrestricted'):
+    with pytest.raises(ValueError,match='relay, open, none or unrestricted'):
         launcher.plan('claude',project,network='host')
 
 
@@ -331,11 +332,14 @@ def test_relay_failure_cleans_up_and_never_falls_back_to_open_network(project,mo
 
 
 def test_relay_sidecar_is_constrained_and_labelled_for_its_session(fake_engine,monkeypatch):
+    monkeypatch.setattr(importlib.import_module('policy'),'pin_engine',lambda engine:('mac',None))
+    monkeypatch.setattr(importlib.import_module('podman'),'default_route',lambda run:())
     # One reply serves both questions: the relay's address (inspect) and the internal subnet (network inspect).
     fake_engine.reply(stdout=json.dumps([{'NetworkSettings':{'Networks':{'jail-session-abc-net':{'IPAddress':'10.89.0.7'}}},
                                           'subnets':[{'subnet':'10.89.0.0/24','gateway':'10.89.0.1'}]}]))
     assert launcher.start_relay('jail-session-abc',Path('/p'))==('10.89.0.7','10.89.0.254')
-    create,egress,run=fake_engine.calls[0],fake_engine.calls[2],fake_engine.calls[3]
+    made=[c for c in fake_engine.calls if c[1] in ('network','run')]  # without the question which engine this is
+    create,egress,run=made[0],made[2],made[3]
     assert create[:4]==['podman','network','create','--internal'] and '--disable-dns' in create
     # Its own way out, not Podman's shared default network, and it serves the agent's pinned address only.
     assert egress[:3]==['podman','network','create'] and egress[-1]=='jail-session-abc-out' and '--internal' not in egress
@@ -346,6 +350,9 @@ def test_relay_sidecar_is_constrained_and_labelled_for_its_session(fake_engine,m
     assert mount.endswith('dst=/run/relay-policy,ro')
     policy=json.loads((launcher.data_dir()/'sessions/jail-session-abc/policy.json').read_text())
     assert {'api.anthropic.com','chatgpt.com','github.com'}<={d['host'] for d in policy['destinations']}
+    fake_engine.reply(returncode=1)
     launcher.stop_relay('jail-session-abc')
     assert not (launcher.data_dir()/'sessions/jail-session-abc').exists()
-    assert fake_engine.calls[-3:]==[['podman','rm','-f','jail-session-abc-relay'],['podman','network','rm','jail-session-abc-net'],['podman','network','rm','jail-session-abc-out']]
+    assert [c for c in fake_engine.calls if c[1] in ('rm','network','container')][-7:]==[['podman','rm','-f','jail-session-abc-relay'],['podman','network','rm','jail-session-abc-net'],['podman','network','rm','jail-session-abc-out'],
+                                    ['podman','container','exists','jail-session-abc'],['podman','container','exists','jail-session-abc-relay'],
+                                    ['podman','network','exists','jail-session-abc-net'],['podman','network','exists','jail-session-abc-out']]

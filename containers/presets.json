@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "about": "Reviewed relay destinations. Exact host and port only: no wildcards, no IP addresses. Change through a pull request.",
+  "about": "Reviewed relay destinations: an exact host and port, or a suffix, which is a name and every subdomain of it. No public suffixes (except readthedocs.io, which is in that list's private section: each of its subdomains has its own owner), cloud storage or CDN suffixes, IP addresses, paste sites, file sharing, shorteners, webhook receivers or chat APIs. user_content marks a destination where anyone can publish. Change through a pull request, with a source for each new destination. A new suffix is checked against publicsuffix.org in review; public_suffix records the result and the list's date.",
   "default": ["openai", "anthropic", "github", "pypi", "npm", "openai-docs"],
   "presets": {
     "openai": {
@@ -32,30 +32,89 @@
     "github": {
       "about": "git over HTTPS and gh for the default git workflow",
       "destinations": [
-        {"host": "github.com", "reason": "git over HTTPS"},
-        {"host": "api.github.com", "reason": "gh and pull requests"}
+        {"host": "github.com", "reason": "git over HTTPS", "user_content": true},
+        {"host": "api.github.com", "reason": "gh and pull requests", "user_content": true}
       ]
     },
     "github-extended": {
       "about": "GitHub downloads, release assets and uploads; these serve content from any user",
       "destinations": [
-        {"host": "codeload.github.com", "reason": "Archive downloads"},
-        {"host": "objects.githubusercontent.com", "reason": "Release assets"},
-        {"host": "raw.githubusercontent.com", "reason": "Raw files"},
-        {"host": "uploads.github.com", "reason": "Release uploads"}
+        {"host": "codeload.github.com", "reason": "Archive downloads", "user_content": true},
+        {"host": "objects.githubusercontent.com", "reason": "Release assets", "user_content": true},
+        {"host": "raw.githubusercontent.com", "reason": "Raw files", "user_content": true},
+        {"host": "uploads.github.com", "reason": "Release uploads", "user_content": true}
       ]
     },
     "pypi": {
       "about": "Python packages",
       "destinations": [
-        {"host": "pypi.org", "reason": "Package index"},
-        {"host": "files.pythonhosted.org", "reason": "Package files"}
+        {"host": "pypi.org", "reason": "Package index", "user_content": true},
+        {"host": "files.pythonhosted.org", "reason": "Package files", "user_content": true}
       ]
     },
     "npm": {
       "about": "npm packages",
       "destinations": [
-        {"host": "registry.npmjs.org", "reason": "Package registry"}
+        {"host": "registry.npmjs.org", "reason": "Package registry", "user_content": true}
+      ]
+    },
+    "research": {
+      "about": "Documentation, standards, package pages, Stack Exchange and Wikipedia for coding research",
+      "destinations": [
+        {"host": "docs.python.org", "reason": "Python documentation", "source": "https://docs.python.org/3/library/index.html"},
+        {"host": "peps.python.org", "reason": "Python enhancement proposals", "source": "https://peps.python.org/pep-0008/"},
+        {"host": "doc.rust-lang.org", "reason": "Rust and Cargo documentation", "source": "https://doc.rust-lang.org/std/"},
+        {"host": "docs.rs", "reason": "Rust crate documentation", "user_content": true, "source": "https://docs.rs/about"},
+        {"host": "go.dev", "reason": "Go documentation", "source": "https://go.dev/ref/mod"},
+        {"host": "pkg.go.dev", "reason": "Go package documentation", "user_content": true, "source": "https://pkg.go.dev/std"},
+        {"host": "nodejs.org", "reason": "Node.js documentation", "source": "https://nodejs.org/dist/latest/docs/api/fs.html"},
+        {"host": "docs.oracle.com", "reason": "Java documentation", "source": "https://docs.oracle.com/en/java/javase/25/index.html"},
+        {"host": "kotlinlang.org", "reason": "Kotlin documentation", "source": "https://kotlinlang.org/docs/home.html"},
+        {"host": "docs.swift.org", "reason": "Swift documentation", "source": "https://docs.swift.org/swift-book/ReferenceManual/"},
+        {"host": "docs.djangoproject.com", "reason": "Django documentation", "source": "https://docs.djangoproject.com/en/3.2/"},
+        {"host": "developer.mozilla.org", "reason": "MDN web documentation", "source": "https://developer.mozilla.org/en-US/docs/Learn_web_development/Extensions/Client-side_APIs/Third_party_APIs"},
+        {"host": "www.postgresql.org", "reason": "PostgreSQL documentation", "source": "https://www.postgresql.org/docs/current/sql-select.html"},
+        {"host": "git-scm.com", "reason": "Git documentation", "source": "https://git-scm.com/docs"},
+        {"host": "docs.docker.com", "reason": "Docker documentation", "source": "https://docs.docker.com/reference/api/registry/latest/"},
+        {"host": "kubernetes.io", "reason": "Kubernetes documentation", "source": "https://kubernetes.io/docs/concepts/workloads/pods/"},
+        {"host": "docs.github.com", "reason": "GitHub documentation", "source": "https://docs.github.com/en/actions/reference/runners/self-hosted-runners"},
+        {"host": "maven.apache.org", "reason": "Maven documentation", "source": "https://maven.apache.org/pom.html"},
+        {"host": "guides.rubygems.org", "reason": "RubyGems documentation", "source": "https://guides.rubygems.org/rubygems-org-compact-index-api/"},
+        {"host": "learn.microsoft.com", "reason": "Microsoft Learn, Microsoft Q&A included", "user_content": true, "source": "https://learn.microsoft.com/cli/azure/install-azure-cli-linux"},
+        {"host": "docs.aws.amazon.com", "reason": "AWS documentation", "source": "https://docs.aws.amazon.com/sdk-for-swift/latest/developer-guide/home.html"},
+        {"host": "docs.cloud.google.com", "reason": "Google Cloud documentation", "source": "https://docs.cloud.google.com/run/docs/setup"},
+        {"host": "cloud.google.com", "reason": "Older Google Cloud documentation links", "source": "https://cloud.google.com/storage/docs/json_api/v1/objects/list"},
+        {"host": "developer.apple.com", "reason": "Apple developer documentation", "source": "https://developer.apple.com/documentation/swiftui/list"},
+        {"host": "www.rfc-editor.org", "reason": "RFCs", "source": "https://www.rfc-editor.org/info/rfc9110/"},
+        {"host": "datatracker.ietf.org", "reason": "IETF drafts and RFCs", "source": "https://datatracker.ietf.org/doc/rfc9110/"},
+        {"host": "www.w3.org", "reason": "W3C standards", "source": "https://www.w3.org/TR/WCAG21/"},
+        {"host": "html.spec.whatwg.org", "reason": "HTML standard", "source": "https://html.spec.whatwg.org/"},
+        {"host": "crates.io", "reason": "Rust package pages", "user_content": true, "source": "https://crates.io/crates/latest-version"},
+        {"host": "www.npmjs.com", "reason": "npm package pages", "user_content": true, "source": "https://www.npmjs.com/package/@actions/artifact"},
+        {"host": "stackoverflow.com", "reason": "Programming questions and answers", "user_content": true, "source": "https://en.wikipedia.org/wiki/Stack_Overflow"},
+        {"host": "serverfault.com", "reason": "Server administration questions and answers", "user_content": true, "source": "https://stackoverflow.blog/2010/09/11/global-network-auto-login/"},
+        {"host": "superuser.com", "reason": "Computer questions and answers", "user_content": true, "source": "https://stackoverflow.blog/2010/09/11/global-network-auto-login/"},
+        {"suffix": "stackexchange.com", "public_suffix": "not listed (2026-11-29)", "reason": "Stack Exchange sites, one subdomain per topic", "user_content": true, "source": "https://stackoverflow.blog/2010/10/05/domain-names-the-wrong-question/"},
+        {"suffix": "wikipedia.org", "public_suffix": "not listed (2026-11-29)", "reason": "Wikipedia, one subdomain per language", "user_content": true, "source": "https://en.wikipedia.org/wiki/Help:Language"},
+        {"suffix": "readthedocs.io", "public_suffix": "private section (2026-11-29): each subdomain has its own owner", "reason": "Project documentation, one subdomain per project", "user_content": true, "source": "https://docs.readthedocs.com/platform/stable/canonical-urls.html"}
+      ]
+    },
+    "registries": {
+      "about": "Package registries besides PyPI and npm: crates.io, Go modules, RubyGems, Maven Central, Docker Hub and GHCR",
+      "destinations": [
+        {"host": "index.crates.io", "reason": "Rust package index", "user_content": true, "source": "https://blog.rust-lang.org/2023/03/09/Rust-1.68.0/"},
+        {"host": "static.crates.io", "reason": "Rust package files", "user_content": true, "source": "https://blog.rust-lang.org/2026/01/21/crates-io-development-update/"},
+        {"host": "proxy.golang.org", "reason": "Go module proxy; a module file it redirects to another host fails", "user_content": true, "source": "https://proxy.golang.org/"},
+        {"host": "sum.golang.org", "reason": "Go checksum database", "source": "https://go.dev/ref/mod"},
+        {"host": "rubygems.org", "reason": "Ruby package files", "user_content": true, "source": "https://guides.rubygems.org/rubygems-org-compact-index-api/"},
+        {"host": "index.rubygems.org", "reason": "Ruby package index", "user_content": true, "source": "https://rubyonrails.org/world/2026/sessions/rubygems-compact-index"},
+        {"host": "repo.maven.apache.org", "reason": "Maven Central, the Maven default", "user_content": true, "source": "https://maven.apache.org/ref/3.9.16/maven-model-builder/super-pom.html"},
+        {"host": "repo1.maven.org", "reason": "Maven Central under its other name", "user_content": true, "source": "https://central.sonatype.org/consume/consume-apache-maven/"},
+        {"host": "registry-1.docker.io", "reason": "Docker Hub pulls and pushes", "user_content": true, "source": "https://docs.docker.com/desktop/setup/allow-list/"},
+        {"host": "auth.docker.io", "reason": "Docker Hub tokens", "source": "https://docs.docker.com/desktop/setup/allow-list/"},
+        {"host": "production.cloudfront.docker.com", "reason": "Docker Hub image layers, as Docker's allow-list names it", "user_content": true, "source": "https://docs.docker.com/desktop/setup/allow-list/"},
+        {"host": "ghcr.io", "reason": "GitHub container registry", "user_content": true, "source": "https://docs.github.com/en/actions/reference/runners/self-hosted-runners"},
+        {"host": "pkg-containers.githubusercontent.com", "reason": "GitHub container image layers", "user_content": true, "source": "https://docs.github.com/en/actions/reference/runners/self-hosted-runners"}
       ]
     }
   }

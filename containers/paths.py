@@ -41,6 +41,12 @@ RESERVED = (
 )
 
 
+def printable(text):
+    """Text for a terminal: control, bidi and other unprintable characters as escapes, so a name can't change what is
+    shown around it."""
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode() for c in str(text))
+
+
 def plain(path):
     p = Path(path).expanduser()
     if p.is_symlink():
@@ -367,7 +373,7 @@ def machine_lock():
 def launch_gate(sources, engine, *, replacing=None):
     """Hold this until the new container is running (shown by `podman ps`), then close it. It refuses to mount
     anything when a running Jail container can write a folder on its way there, or, for a writable mount, when
-    the new container could write a folder on the way to a running container's writable mount.
+    the new container could write a folder on the way to a running container's writable mount or Claude policy.
 
     Podman resolves a mount's path again when it mounts it, after Jail's checks: an agent that can write a parent
     could swap it for a symlink in between, and the new container would get another folder, host-only state
@@ -380,6 +386,8 @@ def launch_gate(sources, engine, *, replacing=None):
 
     The lock (shared by every Jail launch on this host) keeps two launches from passing their checks before
     either container is running, which would put one inside the other unchecked."""
+    from config import MANAGED_SETTINGS
+
     lock = launch_lock()
     try:
         sources = [(what, Path(p), writable) for what, p, writable in sources]
@@ -387,7 +395,8 @@ def launch_gate(sources, engine, *, replacing=None):
         refuse_legacy_roots()
         running = running_containers(engine)
         refuse_legacy_containers(running)
-        for name, folder in writable_binds(info for info in running if container_name(info) != replacing):
+        others = [info for info in running if container_name(info) != replacing]
+        for name, folder in writable_binds(others):
             folder = Path(folder)
             for what, p, writable in sources:
                 if folder.exists():
@@ -406,6 +415,17 @@ def launch_gate(sources, engine, *, replacing=None):
                         f'{what} {p} contains {folder}, which the running container {name} mounts writable; this '
                         f'container could move it from under {name}. Stop {name} first, or select a folder beside it'
                     )
+        for info in others:
+            for mount in info.get('Mounts') or []:
+                source = mount.get('Source')
+                if mount.get('Type') != 'bind' or mount.get('Destination') != MANAGED_SETTINGS or not source:
+                    continue
+                for what, p, writable in sources:
+                    if writable and (p in Path(source).parents or identities(p)[0] in passed_through(source)):
+                        raise ValueError(
+                            f'{what} {p} contains the Claude managed settings file {source} used by '
+                            f'{container_name(info)}. Stop that container first, or select a folder outside the file'
+                        )
         recheck_mount_sources(sources)
     except BaseException:
         lock.close()
@@ -417,9 +437,9 @@ def mount_source_identity(what, path):
     info = path.lstat()
     if what != 'Configuration input' and stat.S_ISDIR(info.st_mode):
         return info.st_dev, info.st_ino
-    if what != 'Project' and stat.S_ISREG(info.st_mode):
+    if what not in ('Project', 'Worktree') and stat.S_ISREG(info.st_mode):
         return None
-    kind = {'Project': 'a directory', 'Configuration input': 'a regular file'}
+    kind = {'Project': 'a directory', 'Worktree': 'a directory', 'Configuration input': 'a regular file'}
     raise ValueError(f'{what} {path} must be {kind.get(what, "a regular file or directory")}')
 
 
@@ -444,7 +464,7 @@ def recheck_mount_sources(sources, *, previous=None):
             )
         outside_protected(p, what)
         outside_credentials(p, what)
-        if what == 'Project' and not p.is_dir():
+        if what in ('Project', 'Worktree') and not p.is_dir():
             raise ValueError(f'{what} {p} must be a directory')
         if what == 'Configuration input' and not p.is_file():
             raise ValueError(f'{what} {p} must be a regular file')
@@ -459,7 +479,15 @@ def recheck_mount_sources(sources, *, previous=None):
             continue
         if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
             raise ValueError(f'{what} {p} was replaced after Jail checked it')
-        workspace(p)
+        try:
+            workspace(p)
+        except ValueError as exc:
+            if what == 'Worktree':
+                import worktrees
+
+                project = next(source for kind, source, _ in sources if kind == 'Project')
+                raise ValueError(f'{what} {p}: {exc}. To start without it: {worktrees.words("remove", project, p)}')
+            raise
         after = p.lstat()
         if (after.st_dev, after.st_ino) != expected:
             raise ValueError(f'{what} {p} was replaced while Jail checked it')

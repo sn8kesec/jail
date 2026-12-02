@@ -19,19 +19,44 @@ def load(name, monkeypatch):
     return loaded
 
 
-@pytest.fixture
-def checkout(tmp_path, monkeypatch):
-    """A committed Jail checkout with this tree's tracked files."""
-    for k, v in (('GIT_AUTHOR_NAME', 't'), ('GIT_AUTHOR_EMAIL', 't@e'), ('GIT_COMMITTER_NAME', 't'), ('GIT_COMMITTER_EMAIL', 't@e')):
-        monkeypatch.setenv(k, v)
-    repo = tmp_path / 'projects/jail'; repo.mkdir(parents=True)
+@pytest.fixture(scope='module')
+def checkout_template(tmp_path_factory):
+    """Pre-built committed Jail checkout template built once per module."""
+    base = tmp_path_factory.mktemp('controller-checkout')
+    git_home = base / 'git-home'
+    git_home.mkdir()
+    env = {
+        **os.environ,
+        'HOME': str(git_home),
+        'XDG_CONFIG_HOME': str(git_home / '.config'),
+        'GIT_CONFIG_GLOBAL': '/dev/null',
+        'GIT_AUTHOR_NAME': 't',
+        'GIT_AUTHOR_EMAIL': 't@e',
+        'GIT_COMMITTER_NAME': 't',
+        'GIT_COMMITTER_EMAIL': 't@e',
+    }
+    repo = base / 'jail'
+    repo.mkdir()
     files = subprocess.run(['git', '-C', str(ROOT), 'ls-files', '-z'], capture_output=True, text=True, check=True).stdout.split('\0')
     for f in filter(None, files):
         src = ROOT / f
         if src.is_file():
-            (repo / f).parent.mkdir(parents=True, exist_ok=True); (repo / f).write_bytes(src.read_bytes()); (repo / f).chmod(src.stat().st_mode & 0o777)
+            (repo / f).parent.mkdir(parents=True, exist_ok=True)
+            (repo / f).write_bytes(src.read_bytes())
+            (repo / f).chmod(src.stat().st_mode & 0o777)
     for args in (['init', '-q'], ['add', '-A'], ['commit', '-qm', 'snapshot']):
-        subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
+        subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True, env=env)
+    return repo
+
+
+@pytest.fixture
+def checkout(tmp_path, monkeypatch, checkout_template):
+    """A committed Jail checkout with this tree's tracked files."""
+    for k, v in (('GIT_AUTHOR_NAME', 't'), ('GIT_AUTHOR_EMAIL', 't@e'), ('GIT_COMMITTER_NAME', 't'), ('GIT_COMMITTER_EMAIL', 't@e')):
+        monkeypatch.setenv(k, v)
+    (tmp_path / 'projects').mkdir()
+    repo = tmp_path / 'projects/jail'
+    shutil.copytree(checkout_template, repo, symlinks=True)
     return repo
 
 

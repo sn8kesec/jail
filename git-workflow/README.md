@@ -29,12 +29,14 @@ Claude Code's deny rules match command prefixes for standard spellings of `gh pr
 
 ## Usage inside Jail
 
-Jail copies this folder into the container image and applies it the first time a profile starts Claude Code or Codex (and again only when the kit's `VERSION` changes), so manual edits or deletions persist. To opt out for a profile inside a container, create the opt-out marker:
+Jail copies this folder into the container image and applies it to both tools whenever it sets up a profile's session, `jail shell` included (and again only when the kit's `VERSION` changes), so manual edits or deletions persist. To opt out for a profile inside a container, create the opt-out marker:
 
 ```sh
 echo off > ~/.claude/.jail-git-workflow
 echo off > ~/.codex/.jail-git-workflow
 ```
+
+By then Jail has usually applied the kit once already. To keep it out of a new profile, or to remove what it wrote, see [GitHub](../wiki/GitHub.md).
 
 For ordinary GitHub sign-in inside Jail, run `jail shell` in your project and then `github-login`. It runs `gh auth login`, configures Git to use `gh` for HTTPS pushes, and sets a commit name and GitHub noreply email if none is configured. If GitHub cannot be reached (for example, blocked by the relay), `github-login` reports the error and exits without modifying saved credentials.
 
