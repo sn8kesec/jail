@@ -23,7 +23,7 @@ Jail writes two SSH names for the project, included from `~/.ssh/config`: a read
 
 1. Open Settings -> Connections.
 2. Enable the project's SSH alias (`jail-my-project` in the example above) and select the project folder.
-3. Choose "Approve for me" under the composer to use Codex's automatic reviewer. Choose "Ask for approval" if you want to review requests yourself. A Custom preset must use the `read-only` or `workspace-write` sandbox and the `on-request` approval policy. Jail refuses the unrestricted sandbox used by Full access. [Codex sandboxing guide](https://learn.chatgpt.com/docs/sandboxing)
+3. Choose "Approve for me" under the composer to use [Codex's automatic reviewer](https://learn.chatgpt.com/docs/sandboxing). Choose "Ask for approval" if you want to review requests yourself. A Custom preset must use the `read-only` or `workspace-write` sandbox and the `on-request` approval policy. Jail refuses the unrestricted sandbox used by Full access. The current Jail release has not tested the app's preset behavior over SSH.
 
 Codex's own sandbox runs in the container, with the image's bubblewrap, so the app needs nothing installed on your computer for it.
 
