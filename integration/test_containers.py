@@ -5,7 +5,8 @@ import subprocess
 import time
 from pathlib import Path
 
-from conftest import (ALLOWED_HOST, ALLOWED_PATH, DENIED_HOST, REVOCATION_HOST, REVOCATION_PORT, control_expected,
+from conftest import (ALLOWED_HOST, ALLOWED_PATH, DENIED_HOST, IT_MANAGED_SETTINGS, REVOCATION_HOST,
+                      REVOCATION_PORT, control_expected,
                       host_ip, in_jail, in_plain_container, inspect, names, opened_at, parse_probe, run, snapshot,
                       ssh_options, volumes, wait_until)
 
@@ -221,8 +222,16 @@ def test_a_profiles_provider_variables_and_ca_reach_shared_container_sessions(pr
     assert expected in mounts, mounts
     if expected != '/workspace':
         assert '/workspace' not in mounts, mounts
-    for target in ('/run/provider-env.json', '/run/operator-ca.pem'):
+    managed = '/etc/claude-code/managed-settings.json'
+    for target in ('/run/provider-env.json', '/run/operator-ca.pem', managed):
         assert target in mounts and not mounts[target].get('RW', True), mounts.get(target)
+    # Claude Code reads its managed policy there; the agent can read it and can't change it.
+    assert run('podman', 'exec', agent, 'cat', managed, check=True).stdout == IT_MANAGED_SETTINGS
+    assert run('podman', 'exec', agent, 'sh', '-c', f': > {managed}').returncode != 0
+    # A --temp container on the same profile mounts it the same way.
+    temp = run('jail', 'exec', str(project), '--temp', '--', 'sh', '-c', f'cat {managed} && ! : > {managed}',
+               timeout=600, check=True)
+    assert IT_MANAGED_SETTINGS in temp.stdout, temp.stdout
 
 
 def test_desktop_sessions_run_nothing_from_the_profile_home_first(started):

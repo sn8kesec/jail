@@ -137,6 +137,7 @@ def validate(data):
                 'github_app',
                 'provider_env',
                 'ca_file',
+                'managed_settings',
                 'image',
             ),
             where,
@@ -171,7 +172,7 @@ def validate(data):
         if app is not None and (not isinstance(app, str) or not PROFILE_NAME.fullmatch(app)):
             fail(f'{where} github_app must be the name of an App from jail github configure --app')
         files = {}
-        for key in ('provider_env', 'ca_file'):
+        for key in ('provider_env', 'ca_file', 'managed_settings'):
             value = table.get(key)
             if value is not None:
                 if not isinstance(value, str) or not Path(os.path.expanduser(value)).is_absolute():
@@ -188,6 +189,7 @@ def validate(data):
             'image': image(table, where),
             'provider_env': files.get('provider_env'),
             'ca_file': files.get('ca_file'),
+            'managed_settings': files.get('managed_settings'),
         }
 
     def known(name, where):
@@ -250,6 +252,35 @@ def profile_for(project, chosen=None):
     return None, None
 
 
+# Claude Code's managed-settings path on Linux. A profile's managed_settings file is mounted there read-only, so
+# the agent can't change the policy its Claude Code enforces.
+MANAGED_SETTINGS = '/etc/claude-code/managed-settings.json'
+
+
+def _strict_constant(name):
+    raise ValueError(f'{name} is not JSON')
+
+
+def check_managed_settings(data, where):
+    """Refuse a managed_settings file Claude Code couldn't read as a policy: it must be a strict JSON object
+    (Python's parser alone would accept NaN and Infinity, which Claude Code refuses)."""
+    try:
+        value = json.loads(data, parse_constant=_strict_constant)
+    except (UnicodeDecodeError, ValueError):
+        value = None
+    if not isinstance(value, dict):
+        raise ValueError(f'{where}: must be a JSON object of Claude Code settings')
+
+
+def refuse_writable_managed_settings(path, project, where):
+    """The agent must not be able to edit its own policy: refuse a managed_settings file in or around the project,
+    which the container mounts writable."""
+    from paths import overlaps
+
+    if overlaps(path, project):
+        raise ValueError(f'{where}: is inside the project, where the agent could change it; keep it outside')
+
+
 UNSET = dict.fromkeys(
     (
         'privacy',
@@ -261,6 +292,7 @@ UNSET = dict.fromkeys(
         'github_app',
         'provider_env',
         'ca_file',
+        'managed_settings',
         'image',
     )
 )

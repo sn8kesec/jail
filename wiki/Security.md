@@ -45,7 +45,7 @@ A strict profile refuses a custom image each time its container starts or is use
 
 Shared containers on the same profile mount the same host-side home directory (`~/.local/share/jail/homes/<profile>`). Every project on that profile can use its Claude Code, Codex, and GitHub sign-ins, as well as its tool settings and shell startup files. Give projects separate profiles before signing in whenever they should not share accounts. See [Profiles](Profiles.md).
 
-If you pass provider API keys (`provider_env`) or custom CAs (`ca_file`), the agent can read those files inside the container.
+If you pass provider API keys (`provider_env`), custom CAs (`ca_file`) or a Claude Code managed policy (`managed_settings`), the agent can read those files inside the container. All three are mounted read-only.
 
 For GitHub access, Claude Code's command-prefix deny rules catch common push and merge commands, but they are workflow guidance and cannot stop an agent with a broad write token from modifying repositories through other commands or API calls. Use GitHub branch protection or rulesets to enforce pull-request review, or bind the project to the [GitHub App broker](GitHub.md) for repository-scoped, short-lived tokens. Restart the project after changing a broker binding; any token already issued remains valid until it expires.
 

@@ -221,22 +221,27 @@ def revocation_upstream(project):
         shutil.rmtree(files, ignore_errors=True)
 
 
+IT_MANAGED_SETTINGS = '{"availableModels": ["jail-it-model"]}\n'
+
+
 @pytest.fixture
 def provider_profile(project):
-    """config.toml maps the project to profile it-provider, which sets provider_env (AWS_REGION) and ca_file (a
-    fresh CA, common name jail-it-ca). Both files sit beside the project, where a Podman machine can mount them;
-    the project gets the TLS server certificates of certificates() in .jail-tls/. Yields (project, the CA's
-    common name); an existing config.toml is put back afterwards."""
+    """config.toml maps the project to profile it-provider, which sets provider_env (AWS_REGION), ca_file (a
+    fresh CA, common name jail-it-ca) and managed_settings (IT_MANAGED_SETTINGS). The files sit beside the
+    project, where a Podman machine can mount them; the project gets the TLS server certificates of certificates()
+    in .jail-tls/. Yields (project, the CA's common name); an existing config.toml is put back afterwards."""
     files = project.parent / (project.name + '-files')
     files.mkdir()
     (project / '.jail-tls').mkdir()
     (files / 'provider.json').write_text(json.dumps({'AWS_REGION': 'jail-it-region'}))
+    (files / 'managed.json').write_text(IT_MANAGED_SETTINGS)
     certificates(files, project / '.jail-tls')
     config = Path.home() / '.config/jail/config.toml'
     before = config.read_bytes() if config.exists() else None
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(f'version = 1\n[profiles.it-provider]\nprovider_env = "{files / "provider.json"}"\n'
-                      f'ca_file = "{files / "ca.pem"}"\n[projects."{project}"]\nprofile = "it-provider"\n')
+                      f'ca_file = "{files / "ca.pem"}"\nmanaged_settings = "{files / "managed.json"}"\n'
+                      f'[projects."{project}"]\nprofile = "it-provider"\n')
     try:
         yield project, 'jail-it-ca'
     finally:

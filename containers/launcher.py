@@ -262,6 +262,7 @@ def plan(
     session='jail-session',
     *,
     source_state=None,
+    managed_settings=None,
 ):
     checked_project = workspace(project)
     if source_state is not None and checked_project != project:
@@ -324,6 +325,16 @@ def plan(
             if not p.is_file():
                 raise ValueError(f'Explicit configuration input missing: {p} is not a file')
             mounts.append({'type': 'bind', 'source': str(p), 'target': target, 'read_only': True})
+    if managed_settings:
+        p = plain(managed_settings)
+        where = f'Managed settings {p}'
+        outside_protected(p, where)
+        outside_credentials(p, where)
+        if not p.is_file() or p.is_symlink():
+            raise ValueError(f'{where} must be a regular file')
+        config.refuse_writable_managed_settings(p, project, where)
+        config.check_managed_settings(p.read_bytes(), where)
+        mounts.append({'type': 'bind', 'source': str(p), 'target': config.MANAGED_SETTINGS, 'read_only': True})
     env = {k: os.environ[k] for k in ('TERM', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION') if os.environ.get(k)}
     env.update(
         TERM=env.get('TERM', 'xterm-256color'), CLAUDE_CODE_DISABLE_MOUSE='1', CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN='1'
@@ -367,7 +378,7 @@ def mounted_as(target):
     """What a --temp mount is, by where it goes, for messages."""
     if target.startswith('/inputs/'):
         return 'Input'
-    return 'Configuration input' if target.startswith('/run/') else 'Project'
+    return 'Configuration input' if target.startswith('/run/') or target == config.MANAGED_SETTINGS else 'Project'
 
 
 SEED_FILES = ('settings.json', 'config.toml')  # what session.init_profile reads from --settings-dir
@@ -1587,6 +1598,7 @@ def temporary(args, stdio, arguments):
         network,
         session,
         source_state=source_state,
+        managed_settings=settings['managed_settings'],
     )
     if strict:
         files = sealed.files(write=not args.dry_run)

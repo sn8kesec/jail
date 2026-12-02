@@ -47,6 +47,7 @@ Each `[profiles.<name>]` table accepts the following keys:
 | `provider_env` | Path to a JSON object mapping supported provider environment variable names to string values, such as `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` or `CURSOR_API_KEY`. An earlier version refuses a file that holds a name it does not know, so remove newer names before `jail rollback`. |
 | `image` | Official image a project using this profile starts with, when the project has no saved choice: `"env"`, `"lean"` or `"dev"`. See [Workload images](#workload-images). |
 | `ca_file` | Path to a PEM certificate authority file that Jail adds to the container's system trust bundle. |
+| `managed_settings` | Path to a JSON object of Claude Code settings that Jail mounts read-only as Claude Code's managed policy. |
 
 Jail reads profile network settings when it starts or reuses a container. A changed `network_mode` replaces a shared container. A changed `network_strict` does too. An older Jail version does not know these two keys, so `jail rollback` to one refuses until you remove them. The `jail net allow` and `jail net deny` commands also refresh every running relay for the selected project. Use `jail net deny` to revoke a destination immediately, including in a running temporary container.
 
@@ -54,9 +55,11 @@ Jail reads profile network settings when it starts or reuses a container. A chan
 
 ### Provider files and custom CAs
 
-`jail profile new NAME --provider PROVIDER` writes `provider_env` and `allow_hosts` for a [public provider](Profiles.md#choosing-a-provider). Store `provider_env` and `ca_file` outside Jail's own state directories and in a location Podman can bind-mount. Jail mounts both files read-only and applies them consistently across terminal, desktop SSH, and Remote Control sessions. A custom CA augments the system trust store without replacing it.
+`jail profile new NAME --provider PROVIDER` writes `provider_env` and `allow_hosts` for a [public provider](Profiles.md#choosing-a-provider). Store `provider_env`, `ca_file` and `managed_settings` outside Jail's own state directories and in a location Podman can bind-mount. Jail mounts these files read-only and applies them consistently across terminal, desktop SSH, and Remote Control sessions. A custom CA augments the system trust store without replacing it.
 
-For a single temporary run, `--provider-env FILE` and `--ca-file FILE` override the profile settings. On a shared container, changing the path or contents of either file requires replacing the container on the next start; if a terminal, desktop app, or Remote Control session is still active, Jail refuses replacement and tells you to finish those sessions or pass `--restart`.
+`managed_settings` is mounted at `/etc/claude-code/managed-settings.json`, where Claude Code reads its [managed settings](https://code.claude.com/docs/en/settings#settings-files). Those settings take precedence over user and project settings, and the agent cannot change the file. Use it to pin a profile to a provider or a model allowlist, for example `availableModels` with `enforceAvailableModels`. Keep the file outside every project folder: Jail refuses one inside the project it launches, and an agent in another project could edit a file inside that project's folder. If the Claude account signed in on the profile belongs to an organization that sends server-managed settings, Claude Code applies those instead of this file by default. Jail checks only that the file is a strict JSON object; run `/status` in a session to confirm Claude Code accepted it. The same file applies to shared and temporary containers on the profile.
+
+For a single temporary run, `--provider-env FILE` and `--ca-file FILE` override the profile settings. On a shared container, changing the path or contents of any of these files requires replacing the container on the next start; if a terminal, desktop app, or Remote Control session is still active, Jail refuses replacement and tells you to finish those sessions or pass `--restart`.
 
 ## Project settings
 

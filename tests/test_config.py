@@ -69,6 +69,7 @@ def test_a_full_file_parses(jail):
         'github_app': None,
         'provider_env': None,
         'ca_file': None,
+        'managed_settings': None,
         'image': None,
     }
     assert data['projects'] == {str((Path.home() / 'work/api').resolve()): {'profile': 'work', 'allow_hosts': None,
