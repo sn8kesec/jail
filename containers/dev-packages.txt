@@ -1,0 +1,15 @@
+cmake
+ninja-build
+clang
+gdb
+strace
+patchelf
+sqlite3
+libsqlite3-dev
+libssl-dev
+libffi-dev
+zlib1g-dev
+golang-go
+rustc
+cargo
+shellcheck

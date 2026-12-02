@@ -19,4 +19,4 @@ include = ["containers/*.py"]
 quote-style = "preserve"
 
 [tool.ruff.lint]
-select = ["E401", "E701", "E702", "E703"]
+select = ["E401", "E701", "E702", "E703", "F821"]

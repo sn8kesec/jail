@@ -1,0 +1,97 @@
+{
+  "schema": 1,
+  "about": "Public model providers for jail profile new NAME --provider PROVIDER: the relay hosts, the variable names a key file needs and the provider's public address. Never a key, a model ID or a private endpoint. Change through a pull request.",
+  "providers": {
+    "deepseek": {
+      "about": "DeepSeek API.",
+      "hosts": [
+        "api.deepseek.com"
+      ],
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://api.deepseek.com/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": "<your key>"
+      },
+      "guides": {
+        "claude": "https://api-docs.deepseek.com/quick_start/agent_integrations/claude_code/"
+      },
+      "read": "2026-11-30"
+    },
+    "kimi": {
+      "about": "Kimi (Moonshot AI) API, international service.",
+      "hosts": [
+        "api.moonshot.ai"
+      ],
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://api.moonshot.ai/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": "<your key>"
+      },
+      "guides": {
+        "claude": "https://platform.kimi.ai/docs/guide/claude-code-kimi",
+        "codex": "https://platform.kimi.ai/docs/guide/codex-kimi"
+      },
+      "read": "2026-11-30",
+      "codex_base_url": "https://api.moonshot.ai/v1"
+    },
+    "minimax": {
+      "about": "MiniMax API, international service.",
+      "hosts": [
+        "api.minimax.io"
+      ],
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://api.minimax.io/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": "<your key>"
+      },
+      "guides": {
+        "claude": "https://platform.minimax.io/docs/m-plan/claude-code"
+      },
+      "read": "2026-11-30"
+    },
+    "opencode-go": {
+      "about": "OpenCode Go. Its host also serves the provider's website, and the relay cannot tell the paths apart.",
+      "hosts": [
+        "opencode.ai"
+      ],
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://opencode.ai/inference/go/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": "<your key>"
+      },
+      "guides": {
+        "claude": "https://opencode.ai/docs/console/harnesses/claude-code/",
+        "codex": "https://opencode.ai/docs/console/harnesses/codex/"
+      },
+      "read": "2026-11-30",
+      "codex_base_url": "https://opencode.ai/inference/go/openai/v1"
+    },
+    "openrouter": {
+      "about": "OpenRouter. Its guide guarantees Claude Code only with the Anthropic first-party provider behind it. Its host also serves the provider's website, and the relay cannot tell the paths apart.",
+      "hosts": [
+        "openrouter.ai"
+      ],
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://openrouter.ai/api",
+        "ANTHROPIC_AUTH_TOKEN": "<your key>",
+        "ANTHROPIC_API_KEY": ""
+      },
+      "guides": {
+        "claude": "https://openrouter.ai/docs/cookbook/coding-agents/claude-code-integration",
+        "codex": "https://openrouter.ai/docs/cookbook/coding-agents/codex-cli"
+      },
+      "read": "2026-11-30",
+      "codex_base_url": "https://openrouter.ai/api/v1"
+    },
+    "zai": {
+      "about": "Z.AI GLM Coding Plan, international service.",
+      "hosts": [
+        "api.z.ai"
+      ],
+      "env": {
+        "ANTHROPIC_BASE_URL": "https://api.z.ai/api/anthropic",
+        "ANTHROPIC_AUTH_TOKEN": "<your key>"
+      },
+      "guides": {
+        "claude": "https://docs.z.ai/devpack/tool/claude"
+      },
+      "read": "2026-11-30"
+    }
+  }
+}

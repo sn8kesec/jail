@@ -43,7 +43,8 @@ def test_mount_boundary_accepts_instruction_and_skill_symlinks_but_rejects_socke
 def test_relay_pins_approved_private_gateway_but_rejects_metadata(tmp_path, monkeypatch):
     relay = module('relay')
     policy = tmp_path / 'policy.json'
-    policy.write_text(json.dumps({'destinations': [{'host': 'gateway.test', 'port': 7443, 'private': True}]}))
+    policy.write_text(json.dumps({'schema': 4, 'mode': 'relay', 'denies': [],
+                                  'destinations': [{'host': 'gateway.test', 'port': 7443, 'private': True}]}))
     monkeypatch.setattr(relay, 'POLICY_PATH', policy)
     def answers(host, port, **kwargs):
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.20.30.40', port))]
@@ -68,7 +69,7 @@ def test_relay_pins_approved_private_gateway_but_rejects_metadata(tmp_path, monk
 ])
 def test_relay_checks_each_dns_answer(monkeypatch, addresses, expected):
     relay = module('relay')
-    monkeypatch.setattr(relay, 'destinations', lambda: {('gateway.test', 443): (False, None)})
+    monkeypatch.setattr(relay, 'current_policy', lambda: ('relay', {('gateway.test', 443): (False, None)}, set()))
 
     def answers(host, port, **kwargs):
         return [
@@ -90,16 +91,16 @@ def test_relay_rechecks_a_policy_replaced_during_dns(monkeypatch):
     rules = {('gateway.test', 443): (True, None)}
     reads = []
 
-    def destinations():
+    def current_policy():
         reads.append(1)
-        return rules
+        return 'relay', rules, set()
 
     def answers(host, port, **kwargs):
         nonlocal rules
         rules = {('gateway.test', 443): (False, None)}
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.1', port))]
 
-    monkeypatch.setattr(relay, 'destinations', destinations)
+    monkeypatch.setattr(relay, 'current_policy', current_policy)
     monkeypatch.setattr(relay.socket, 'getaddrinfo', answers)
     address = relay.resolve('gateway.test', 443)[0][4][0]
     assert reads == [1]
@@ -127,7 +128,7 @@ def test_private_relay_rule_still_excludes_special_addresses(address, accepted):
 @pytest.mark.parametrize('dns_error', [False, True])
 def test_relay_denies_an_unresolved_name(monkeypatch, dns_error):
     relay = module('relay')
-    monkeypatch.setattr(relay, 'destinations', lambda: {('gateway.test', 443): (False, None)})
+    monkeypatch.setattr(relay, 'current_policy', lambda: ('relay', {('gateway.test', 443): (False, None)}, set()))
 
     def answers(*args, **kwargs):
         if dns_error:
@@ -190,7 +191,7 @@ def test_relay_logs_tls_denials_but_not_transport_closures(monkeypatch, capsys, 
     monkeypatch.setattr(relay, 'socket', SimpleNamespace(socket=lambda *args: upstream))
     endpoint = (socket.AF_INET, socket.SOCK_STREAM, 6, '', ('8.8.8.8', 443))
     monkeypatch.setattr(relay, 'resolve', lambda host, port: [endpoint])
-    monkeypatch.setattr(relay, 'destinations', lambda: {('gateway.test', 443): (False, None)})
+    monkeypatch.setattr(relay, 'current_policy', lambda: ('relay', {('gateway.test', 443): (False, None)}, set()))
     relay.Relay(request, None, None)
 
     assert sent == [b'HTTP/1.1 200 Connection Established\r\n\r\n'] and closed == [True]

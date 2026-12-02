@@ -1,0 +1,42 @@
+{
+  "schema": 1,
+  "about": "Reviewed starting points for jail profile new NAME --template TEMPLATE. A template sets only privacy, network, network_mode and network_strict, never anything tied to one machine or account. Change through a pull request.",
+  "templates": {
+    "offline": {
+      "about": "No relay and no route out for the shared container, which still has its SSH connection from this machine. Use it with jail shell and jail exec.",
+      "risk": "No model can be reached, so the agent CLIs and the desktop apps cannot work. Code that runs there can still change the project folder and the profile home.",
+      "settings": {
+        "network_mode": "none"
+      }
+    },
+    "open": {
+      "about": "Any public hostname over TLS on port 443 through the relay, with a host-side log of connections.",
+      "risk": "The agent can send anything it can read to any public host, and a machine on your network with a public address is reachable.",
+      "settings": {
+        "network_mode": "open"
+      }
+    },
+    "research": {
+      "about": "The default rules plus reviewed documentation sites, Stack Exchange, Wikipedia and more package registries.",
+      "risk": "The agent can send anything it can read to an allowed host; many serve content anyone can publish, and the relay cannot see what is read or sent.",
+      "settings": {
+        "network": ["default", "research", "registries"]
+      }
+    },
+    "sealed": {
+      "about": "Only the Anthropic and OpenAI hosts, no other source of hosts, and the CLIs' own web search and fetch denied. Remove the provider you do not use.",
+      "risk": "The model provider receives what the agent sends, and a process in the container can call the model API directly and ask for provider-side web tools. Not qualified for desktop apps, T3 Code or Remote Control.",
+      "settings": {
+        "network": ["anthropic", "openai"],
+        "network_strict": true
+      }
+    },
+    "standard": {
+      "about": "Jail's default network rules: model providers, GitHub, PyPI and npm through the allowlisted relay.",
+      "risk": "The agent can send anything it can read to an allowed host, such as a GitHub repository or a package registry.",
+      "settings": {
+        "network": ["default"]
+      }
+    }
+  }
+}

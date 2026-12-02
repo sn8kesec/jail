@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import sys
 import re
 import tomllib
@@ -63,9 +64,15 @@ def test_claude_settings_refuse_symlink(tmp_path,monkeypatch):
 
 def test_codex_login_tunnels_only_the_callback(tmp_path,monkeypatch):
     env=module('jail_env',monkeypatch)
-    command=env.login_command(tmp_path/'project',tmp_path/'state')
+    project=Path('/Users/me/my project')
+    command=env.login_command(project,tmp_path/'state')
     assert command[command.index('-L')+1]=='1455:127.0.0.1:1455'
-    assert command[-1]=='cd /workspace && exec codex login'
+    assert command[-1].endswith("; cd '/Users/me/my project' && exec codex login")
+    import subprocess
+    script=command[-1].replace("cd '/Users/me/my project' && exec codex login",'echo signed in')
+    for proxy,said in (('http://agent-proxy:3128','signed in'),('','')):  # none: the container reached has no relay
+        r=subprocess.run(['sh','-c',script],capture_output=True,text=True,env={'PATH':'/usr/bin:/bin','HTTPS_PROXY':proxy})
+        assert r.stdout.strip()==said and (r.returncode==0)==bool(said) and ('no network' in r.stderr)!=bool(said)
     assert '--device-auth' not in ' '.join(command)
     config=(ROOT/'containers/codex-sshd.conf').read_text().splitlines()
     assert 'AllowTcpForwarding local' in config
@@ -197,6 +204,8 @@ def test_checklist_names_each_manual_step_until_it_is_done(tmp_path,monkeypatch)
     for rel in ('.claude/.credentials.json','.codex/auth.json','.config/gh/hosts.yml'):
         (home/rel).parent.mkdir(parents=True,exist_ok=True);(home/rel).write_text('x')
     (state/env.names(project)[0]).mkdir(parents=True);(state/env.names(project)[0]/'ssh_config').write_text('')
+    assert 'jail doctor' in env.guidance(project,state)  # nothing includes it yet
+    (Path.home()/'.ssh').mkdir();(Path.home()/'.ssh/config').write_text(f'Include "{state}/*/ssh_config"\n')
     text=env.guidance(project,state)
     assert '/login' not in text and 'github-login' not in text
     assert 'SSH > "Jail: my projects"' in text and f'turn on {env.names(project)[1]}' in text and 'jail stop --apps' in text
@@ -468,6 +477,7 @@ def test_remote_on_and_off_start_and_stop_only_the_selected_tools(tmp_path,monke
         'Id': env.names(project)[1], 'Mounts': [{'Destination': '/home/agent', 'Source': str(env.home_dir(state))}],
     }])
     monkeypatch.setattr(env,'ensure',lambda *a,**k:calls.append('ensure'))
+    monkeypatch.setattr(env,'inspect',lambda name:None)
     monkeypatch.setattr(env,'docker',lambda *a,**k:calls.append(a[a.index(env.names(project)[1])+1:]) or type('R',(),{'returncode':0,'stdout':'{"status":"notRunning"}','stderr':''})())
     entered=lambda c:c[len(env.ENTER):] if list(c[:len(env.ENTER)])==env.ENTER else pytest.fail(f'not through ENTER: {c}')
     env.remote_control(project,state,'on',('claude',))
@@ -519,7 +529,8 @@ def test_run_with_remote_turns_it_on_after_the_container_is_up(tmp_path,monkeypa
     env=module('jail_env',monkeypatch);calls=[]
     monkeypatch.setattr(env,'ensure',lambda *a,**k:calls.append('ensure') or 'work')
     monkeypatch.setattr(env,'remote_control',lambda project,state,action,tools,profile:calls.append((action,tools,profile)))
-    monkeypatch.setattr(env,'guidance',lambda project,state:'')
+    monkeypatch.setattr(env,'guidance',lambda *a:'')
+    monkeypatch.setattr(env,'inspect',lambda name:None)
     env.run('claude',tmp_path,tmp_path/'state',remote=True)
     assert calls==['ensure',('on',('claude',),'work')]  # the profile the container was just started with
 
@@ -587,7 +598,7 @@ def test_settings_changes_apply_when_the_container_is_already_running(tmp_path,m
     info=mounted_home(env,project,state)
     monkeypatch.setattr(env,'inspect',lambda name:info)
     monkeypatch.setattr(env,'up_to_date',lambda info:True)
-    monkeypatch.setattr(env,'configure_claude',lambda home,remote=False,strict=None:seen.append((home,remote)))
+    monkeypatch.setattr(env,'configure_claude',lambda home,remote=False,*_:seen.append((home,remote)))
     monkeypatch.setattr(env,'start',lambda *a,**k:pytest.fail('should reuse the running container'))
     env.ensure(project,state)
     assert seen==[(env.home_dir(state,'default'),False)]
@@ -643,7 +654,7 @@ def test_remote_control_is_per_project_and_the_profiles_privacy_follows_any_of_t
     monkeypatch.setattr(env, 'running_containers', lambda *a, name, **kw: [{
         'Id': name, 'Mounts': [{'Destination': '/home/agent', 'Source': str(env.home_dir(state, 'work'))}],
     }])
-    monkeypatch.setattr(env,'configure_claude',lambda home,remote,strict:said.append((home.name,remote)))
+    monkeypatch.setattr(env,'configure_claude',lambda home,remote,*_:said.append((home.name,remote)))
     env.set_remote(state,b,('claude',))
     env.remote_control(a,state,'off',('claude',))  # off in a; b still has it on
     assert env.remote_tools(state,a)==() and env.remote_tools(state,b)==('claude',) and said==[('work',True)]
@@ -661,11 +672,13 @@ def start_until_settings(env,monkeypatch,state,project,profile):
     said=[]
     base=state/env.names(project)[0];base.mkdir(parents=True,exist_ok=True)
     (base/'client_key').write_text('key');(base/'client_key.pub').write_text('pub')
+    import policy
+    monkeypatch.setattr(policy,'require_strict',lambda *a:None)  # nothing was published
     for name in ('engine','publish_policy','prepare_accounts'):
         monkeypatch.setattr(env,name,lambda *a,**k:None)
     monkeypatch.setattr(env,'inspect',lambda n:None)
     monkeypatch.setattr(env,'docker',lambda *a,**k:type('R',(),{'returncode':0,'stdout':'','stderr':''})())
-    monkeypatch.setattr(env,'configure_claude',lambda home,remote,strict:said.append((home.name,remote)))
+    monkeypatch.setattr(env,'configure_claude',lambda home,remote,*_:said.append((home.name,remote)))
     monkeypatch.setattr(env,'make_profile_dir',lambda *a:(_ for _ in ()).throw(Applied()))
     with pytest.raises(Applied):
         env.start(project,state,profile=profile)
@@ -689,7 +702,7 @@ def test_remote_off_rechecks_the_switches_before_writing_privacy(tmp_path,monkey
     env.set_remote(state,a,('claude',));env.set_remote(state,b,('claude',))
     held=[]
 
-    def configure(home,remote,strict):
+    def configure(home,remote,*_):
         with open(state.parent/'remote/.lock','a') as probe:
             try:
                 fcntl.flock(probe,fcntl.LOCK_EX|fcntl.LOCK_NB)
@@ -700,5 +713,155 @@ def test_remote_off_rechecks_the_switches_before_writing_privacy(tmp_path,monkey
     env.home_dir(state, 'work').mkdir(parents=True)
     monkeypatch.setattr(env, 'running_containers', lambda *a, **kw: [])
     assert env.remote_control(a,state,'off',('claude',)) == 0
-    env.reconcile(b,state,(),'work')
+    env.reconcile(b,state,(),'work','relay')
     assert held == [True, True]
+
+
+def test_prepare_accounts_keeps_one_agent_row_per_uid_and_gid(tmp_path, monkeypatch):
+    env = module('jail_env', monkeypatch)
+    uid, gid = os.getuid(), os.getgid()
+    passwd = (
+        'root:x:0:0:root:/root:/bin/bash\n'
+        f'core:*:{uid}:1000:CoreOS Admin:/workspace:/bin/sh\n'
+        'agent:x:1001:1001::/home/agent:/bin/sh\n'
+        'malformed-line\n'
+    )
+    group = f'root:x:0:\ndialout:x:{gid}:core\nagent:x:1001:\n'
+
+    def fake_docker(*args, **kwargs):
+        return type('R', (), {'returncode': 0, 'stdout': json.dumps([passwd, group]), 'stderr': ''})()
+
+    monkeypatch.setattr(env, 'docker', fake_docker)
+    env.prepare_accounts(tmp_path)
+    passwd_rows = [r for r in (tmp_path / 'passwd').read_text().splitlines() if r]
+    uid_rows = [r for r in passwd_rows if len(r.split(':')) > 2 and r.split(':')[2] == str(uid)]
+    assert uid_rows == [f'agent:x:{uid}:{gid}::/home/agent:/bin/bash']
+    assert not any(r.startswith('core:') for r in passwd_rows)
+    group_rows = [r for r in (tmp_path / 'group').read_text().splitlines() if r]
+    gid_rows = [r for r in group_rows if len(r.split(':')) > 2 and r.split(':')[2] == str(gid)]
+    assert gid_rows == [f'agent:x:{gid}:']
+
+
+def test_ssh_enter_starts_in_project_directory_only_with_terminal(tmp_path, monkeypatch):
+    cs = module('codex_session', monkeypatch)
+    project = tmp_path / 'my project'
+    project.mkdir()
+    start_dir = tmp_path / 'home'
+    start_dir.mkdir()
+    policy_file = tmp_path / 'session.json'
+    policy_file.write_text(json.dumps({'backend': 'codex-openai', 'workspace': '/workspace', 'project': str(project)}))
+
+    monkeypatch.setattr(cs, 'common', lambda: type('C', (), {'provider_env': staticmethod(lambda: {})})())
+    monkeypatch.setattr(cs, 'client', lambda: type('C', (), {'git_env': staticmethod(lambda env: {})})())
+    monkeypatch.setattr(cs.pwd, 'getpwuid', lambda uid: type('P', (), {'pw_shell': '/bin/bash'})())
+    monkeypatch.setenv('HOME', str(start_dir))
+
+    seen = []
+    real_path = cs.Path
+
+    def patched_path(*args):
+        if args == ('/run/codex-policy/session.json',):
+            return policy_file
+        return real_path(*args)
+
+    class ExecCalled(BaseException):
+        pass
+
+    def fake_execv(path, argv):
+        seen.append((os.getcwd(), os.environ['HOME'], path, argv))
+        raise ExecCalled
+
+    def run_enter():
+        try:
+            cs.enter([])
+        except ExecCalled:
+            return
+        raise AssertionError('os.execv was not called')
+
+    monkeypatch.setattr(cs, 'Path', patched_path)
+    monkeypatch.setattr(cs.os, 'execv', fake_execv)
+
+    # 1. Interactive TTY session moves cwd to host-written session.json 'project' regardless of JAIL_PROJECT.
+    monkeypatch.setattr(cs.os, 'isatty', lambda fd: True)
+    for client_env in (None, str(project), 'relative/path', str(tmp_path / 'missing')):
+        monkeypatch.chdir(start_dir)
+        if client_env is None:
+            monkeypatch.delenv('JAIL_PROJECT', raising=False)
+        else:
+            monkeypatch.setenv('JAIL_PROJECT', client_env)
+        monkeypatch.delenv('SSH_ORIGINAL_COMMAND', raising=False)
+        run_enter()
+        assert seen[-1] == (str(project.resolve()), str(start_dir), '/bin/bash', ['-bash'])
+
+    # 2. Non-TTY sessions (SFTP, scp, desktop commands) stay in /home/agent (start_dir).
+    monkeypatch.setattr(cs.os, 'isatty', lambda fd: False)
+    for command in ('/usr/lib/openssh/sftp-server', 'pwd'):
+        monkeypatch.chdir(start_dir)
+        monkeypatch.setenv('JAIL_PROJECT', str(project))
+        monkeypatch.setenv('SSH_ORIGINAL_COMMAND', command)
+        run_enter()
+        assert seen[-1] == (str(start_dir.resolve()), str(start_dir), '/bin/bash', ['bash', '--norc', '-c', command])
+
+    # 3. Missing or invalid policy 'project' never falls back to client-controlled JAIL_PROJECT.
+    monkeypatch.setattr(cs.os, 'isatty', lambda fd: True)
+    for payload in (
+        {'backend': 'codex-openai', 'workspace': '/workspace'},
+        {'backend': 'codex-openai', 'project': 'relative/path'},
+        {'backend': 'codex-openai', 'project': str(tmp_path / 'missing')},
+    ):
+        policy_file.write_text(json.dumps(payload))
+        monkeypatch.chdir(start_dir)
+        monkeypatch.setenv('JAIL_PROJECT', str(project))
+        monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'pwd')
+        run_enter()
+        assert seen[-1][0] == str(start_dir.resolve())
+
+    # 4. PermissionError on chdir stays in start_dir without crashing, even if is_dir would also raise.
+    denied = str(tmp_path / 'denied')
+    policy_file.write_text(json.dumps({'backend': 'codex-openai', 'project': denied}))
+    real_chdir = os.chdir
+
+    class DeniedPath(type(Path())):
+        def is_dir(self):
+            if str(self) == denied:
+                raise PermissionError('inaccessible parent')
+            return super().is_dir()
+
+    def denied_patched_path(*args):
+        p = patched_path(*args)
+        return DeniedPath(p) if str(p) == denied else p
+
+    def guarded_chdir(path):
+        if str(path) == denied:
+            raise PermissionError('inaccessible parent')
+        real_chdir(path)
+
+    monkeypatch.chdir(start_dir)
+    monkeypatch.setattr(cs, 'Path', denied_patched_path)
+    monkeypatch.setattr(cs.os, 'chdir', guarded_chdir)
+    monkeypatch.setenv('JAIL_PROJECT', str(project))
+    monkeypatch.setenv('SSH_ORIGINAL_COMMAND', 'pwd')
+    run_enter()
+    assert seen[-1][0] == str(start_dir.resolve())
+
+
+def test_preflight_probes_active_project_directory(tmp_path, monkeypatch):
+    sess = module('session', monkeypatch)
+    project = tmp_path / "proj's dir"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    # Even if JAIL_PROJECT points elsewhere (as in --temp when a reserved host path maps to /workspace),
+    # preflight probes os.getcwd(), which both launchers set to the actual writable project mount.
+    monkeypatch.setenv('JAIL_PROJECT', '/srv')
+    recorded = []
+
+    def fake_run(cmd, **kw):
+        recorded.append((cmd, kw))
+        return type('R', (), {'returncode': 0, 'stderr': ''})()
+
+    monkeypatch.setattr(__import__('subprocess'), 'run', fake_run)
+    sess.preflight(Path('/opt/venv'), cache=False)
+    cmd, kw = recorded[0]
+    assert kw['cwd'] == str(project.resolve())
+    probe_code = cmd[-1]
+    assert '/workspace/' not in probe_code and "pathlib.Path('.agent-preflight-" in probe_code

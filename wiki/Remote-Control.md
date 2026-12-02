@@ -2,6 +2,8 @@
 
 Remote Control lets you drive a project's shared Jail container from claude.ai/code, the Claude app, or the ChatGPT app while keeping all files, commands, and network rules inside the container.
 
+Remote Control is not qualified for a profile with `network_strict`. See [Strict profiles](Security.md#strict-profiles).
+
 ## Enabling and disabling Remote Control
 
 Turn Remote Control on when launching a project, or toggle it independently with `jail remote`:

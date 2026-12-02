@@ -90,7 +90,7 @@ def setup(jail, monkeypatch, tmp_path):
         monkeypatch.setattr(launcher, 'stage_controller', stage(name))
         if source is None:  # a rebuild of the installed snapshot this runs from
             monkeypatch.setattr(launcher, 'ROOT', install.controller_dir() / name)
-        return launcher.setup(type('A', (), {'source': source, 'allow_dirty': False})())
+        return launcher.setup(type('A', (), {'source': source, 'allow_dirty': False, 'no_prompt': True})())
     return run, engine, verdict
 
 
@@ -196,6 +196,51 @@ def test_an_interrupted_install_is_never_a_rollback_target(jail, setup):
     assert jail.install.previous_name() == 'aaa'
 
 
+def test_the_next_install_removes_what_a_killed_one_left(jail, setup, capsys):
+    run, engine, _ = setup
+    run('aaa')
+    base = jail.install.controller_dir()
+    (base / '.stage-ccc-killed/containers').mkdir(parents=True)
+    (base / '.stage-ccc-killed/containers/x').write_text('x')
+    jail.install.lock_tree(base / '.stage-ccc-killed', False)
+    outside = base.parent / 'kept'
+    outside.mkdir(mode=0o700)
+    (base / '.stage-link').symlink_to(outside)
+    (base / '.stage-file').write_text('not a folder')
+    closed = base.parent / 'closed'
+    (closed / 'inner').mkdir(parents=True)
+    (base / '.stage-closed').symlink_to(closed / 'inner')
+    closed.chmod(0)
+    try:
+        run('bbb')
+    finally:
+        closed.chmod(0o700)
+    assert not (base / '.stage-ccc-killed').exists() and outside.stat().st_mode & 0o777 == 0o700
+    assert (base / '.stage-link').is_symlink() and (base / '.stage-file').is_file()
+    assert 'removing interrupted installs failed' not in capsys.readouterr().err
+    assert jail.install.current_name() == 'bbb' and jail.install.previous_name() == 'aaa'
+
+
+def test_a_stage_that_cannot_be_removed_is_named_and_stops_no_other(jail, setup, monkeypatch, capsys):
+    run, engine, _ = setup
+    run('aaa')
+    stages = [jail.install.controller_dir() / f'.stage-{n}' for n in 'abc']
+    for stage in stages:
+        stage.mkdir()
+    real, failed = jail.install.lock_tree, []
+
+    def locked(root, writable):
+        if root in stages and not failed:  # the first one visited
+            failed.append(root)
+            raise PermissionError(f'not yours: {root}')
+        real(root, writable)
+    monkeypatch.setattr(jail.install, 'lock_tree', locked)
+    run('bbb')
+    assert [s for s in stages if s.exists()] == failed
+    assert f'could not remove {failed[0]}' in capsys.readouterr().err
+    assert jail.install.current_name() == 'bbb'
+
+
 @pytest.mark.parametrize('stop_at', ['after naming', 'after journal'])
 def test_an_install_killed_before_the_switch_keeps_the_rollback_target(jail, setup, monkeypatch, stop_at):
     """Killed after the new version got its name, or after the journal but before current moved: the rollback
@@ -252,6 +297,60 @@ def test_rollback_moves_the_live_tags_before_switching(jail, setup, monkeypatch)
     with pytest.raises(subprocess.CalledProcessError):
         jail.launcher.rollback()
     assert install.current_name() == 'bbb' and {k: engine.tags.get(t) for k, t in install.IMAGES.items()} == live
+
+
+def test_setup_refuses_a_version_that_cannot_read_a_projects_saved_image(jail, setup):
+    """The staged snapshot here has no images.py, as a version from before saved choices."""
+    import images
+    import jail_env
+
+    run = setup[0]
+    run('aaa')
+    record = images.make('/work/api', 'lean', 'a' * 64)
+    folder = jail_env.DEFAULT_STATE / ('b' * 16)
+    folder.mkdir(parents=True)
+    (folder / 'image.json').write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='cannot keep /work/api on its lean image'):
+        run('bbb')
+    assert jail.install.current_name() == 'aaa'
+
+
+def test_setup_refuses_a_version_that_reads_only_official_choices(jail, setup, monkeypatch):
+    import images
+    import jail_env
+
+    run = setup[0]
+    run('aaa')
+    monkeypatch.setattr(images, 'choice_schema', lambda root: 1)  # tests/test_custom_images.py reads real versions
+    folder = jail_env.DEFAULT_STATE / ('b' * 16)
+    folder.mkdir(parents=True)
+    record = {**images.make('/work/api', 'custom:tools', 'a' * 64), 'schema': 2, 'variant': 'lean', 'base': 'b' * 64}
+    (folder / 'image.json').write_text(json.dumps(record))
+    with pytest.raises(ValueError, match='cannot keep /work/api on its custom:tools image; first run: .* rm .*image.json'):
+        run('bbb')
+    assert jail.install.current_name() == 'aaa'
+    (folder / 'image.json').write_text(json.dumps(images.make('/work/api', 'lean', 'a' * 64)))
+    run('bbb')
+    assert jail.install.current_name() == 'bbb'
+
+
+def test_setup_refuses_a_version_that_cannot_read_the_config(jail, setup, monkeypatch):
+    """No project has a saved choice, so only the version's own parser can tell."""
+    run = setup[0]
+    run('aaa')
+    (Path.home() / '.config/jail').mkdir(parents=True)
+    (Path.home() / '.config/jail/config.toml').write_text('version = 1\n[profiles.work]\nimage = "lean"\n')
+    promote = jail.launcher.promote_snapshot
+
+    def older(name, root):
+        kept = promote(name, root)
+        jail.install.lock_tree(kept, True)
+        (kept / 'containers/config.py').write_text('def load():\n    raise ValueError("unknown setting image")\n')
+        return kept
+    monkeypatch.setattr(jail.launcher, 'promote_snapshot', older)
+    with pytest.raises(ValueError, match="bbb can't read .*unknown setting image.*then run jail setup again"):
+        run('bbb')
+    assert jail.install.current_name() == 'aaa'
 
 
 def test_rollback_restores_and_a_second_one_goes_forward(jail, setup):
@@ -644,7 +743,7 @@ def test_setup_refuses_a_version_from_before_its_image_records(jail, setup, monk
     monkeypatch.setattr(launcher, 'stage_controller', lambda source, allow_dirty=False: ('old', old, True, RECORD))
     monkeypatch.setattr(launcher, 'discard_stage', discarded.append)
     with pytest.raises(ValueError, match='older Jail'):
-        launcher.setup(type('A', (), {'source': '/src', 'allow_dirty': False})())
+        launcher.setup(type('A', (), {'source': '/src', 'allow_dirty': False, 'no_prompt': True})())
     assert jail.install.current_name() == 'aaa' and discarded == [old]
 
 
@@ -737,7 +836,7 @@ def test_a_writable_or_broken_snapshot_is_reported(jail, snapshot):
 def test_the_image_check_runs_under_the_runtime_restrictions(jail, monkeypatch):
     seen = []
 
-    def docker(*args, check=True):
+    def docker(*args, check=True, timeout=None):
         seen.append(args)
         return subprocess.CompletedProcess(args, 0, stdout=json.dumps(['codex is not on PATH']) + '\n', stderr='')
     monkeypatch.setattr(jail.validate, 'docker', docker)
@@ -761,7 +860,7 @@ def test_the_probe_catches_a_script_that_cannot_start(tmp_path, jail):
 
 def test_an_image_that_will_not_start_is_reported(jail, monkeypatch):
     monkeypatch.setattr(jail.validate, 'docker',
-                        lambda *a, check=True: subprocess.CompletedProcess(a, 125, stdout='', stderr='no such image'))
+                        lambda *a, check=True, timeout=None: subprocess.CompletedProcess(a, 125, stdout='', stderr='no such image'))
     assert jail.validate.image('t', 'env', ROOT) == ['t did not start: no such image']
 
 

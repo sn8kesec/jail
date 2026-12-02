@@ -22,7 +22,7 @@ Start with setup and profiles if this is your first time running Jail.
 | [Projects, profiles, and sign-ins](Profiles.md) | Shared vs. temporary containers, profile isolation, signing in to Claude/Codex/GitHub, and Claude privacy settings |
 | [Configuration](Configuration.md) | `~/.config/jail/config.toml` syntax, profile defaults, `provider_env`, custom CAs, and memory/PID limits |
 | [Network rules](Network.md) | How the egress relay works, default presets, live `allow`/`deny` commands, and `--temp` network modes |
-| [Desktop apps](Desktop-apps.md) | Connecting Claude Desktop, the ChatGPT app, and T3 Code Desktop over the loopback SSH bridge |
+| [Desktop apps](Desktop-apps.md) | Connecting Claude Desktop, the ChatGPT app, and T3 Code Desktop over the loopback SSH bridge; Grok Build, Toad, OpenCode, Antigravity, Cursor and Copilot CLIs; ACP clients |
 | [GitHub](GitHub.md) | Ordinary `gh` login, the built-in Git workflow kit, and the optional GitHub App broker for repository-scoped tokens |
 | [Remote Control](Remote-Control.md) | Running Claude Code and Codex Remote Control sessions from a browser or mobile/desktop app |
 | [Security model](Security.md) | Filesystem, account, network, and sandbox boundaries, plus operational risks that remain in scope |

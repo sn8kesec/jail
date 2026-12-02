@@ -8,5 +8,37 @@
   "arm64Manifests": {
     "node": "sha256:b20fe038d9592822dd534600a1ddf467e985178aa3fed60ec441a056c2cc45bd",
     "python": "sha256:739ba32ae445e8d58f3d90feb85f83bebc8346f8dd280fa1eb5848f4ff1ed163"
+  },
+  "variants": {
+    "env": {
+      "harnesses": ["claude", "codex", "t3"],
+      "tools": ["soffice", "pandoc", "gcc", "make", "nmap", "tshark", "pytest", "ruff", "pdftotext -v"],
+      "modules": [
+        "pandas", "numpy", "scipy", "matplotlib", "seaborn", "duckdb", "pyarrow", "openpyxl", "docx",
+        "pypdf", "pdfplumber", "reportlab", "pytest", "httpie", "mitmproxy", "dns", "impacket", "ruff"
+      ],
+      "systemPackages": ["system-packages.txt"],
+      "pythonLock": "requirements.lock"
+    },
+    "lean": {
+      "harnesses": ["claude", "codex", "t3"],
+      "tools": ["git", "gh", "node", "pnpm", "pandoc", "soffice", "pdftotext -v"],
+      "modules": ["openpyxl", "docx", "pypdf", "pdfplumber", "reportlab", "yaml", "defusedxml"],
+      "systemPackages": ["lean-packages.txt"],
+      "pythonLock": "lean-requirements.lock"
+    },
+    "dev": {
+      "harnesses": ["claude", "codex", "t3"],
+      "tools": [
+        "soffice", "pandoc", "gcc", "make", "nmap", "tshark", "pytest", "ruff", "pdftotext -v", "clang",
+        "cmake", "ninja", "gdb", "cargo", "rustc", "shellcheck", "sqlite3", "go version"
+      ],
+      "modules": [
+        "pandas", "numpy", "scipy", "matplotlib", "seaborn", "duckdb", "pyarrow", "openpyxl", "docx",
+        "pypdf", "pdfplumber", "reportlab", "pytest", "httpie", "mitmproxy", "dns", "impacket", "ruff"
+      ],
+      "systemPackages": ["system-packages.txt", "dev-packages.txt"],
+      "pythonLock": "requirements.lock"
+    }
   }
 }

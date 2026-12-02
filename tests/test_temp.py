@@ -31,7 +31,7 @@ def temp(jail, monkeypatch, project):
     for name in ('engine', 'ensure_image'):
         monkeypatch.setattr(launcher, name, lambda *a, **k: None)
     monkeypatch.setattr(launcher, 'limits', lambda: {'memory': 1 << 30, 'pids': 64})
-    monkeypatch.setattr(launcher, 'start_relay', lambda session, p, profile=None: calls.append(('relay', session)) or ('10.0.0.2', '10.0.0.254'))
+    monkeypatch.setattr(launcher, 'start_relay', lambda session, p, profile=None, mode='relay', strict=False: calls.append(('relay', session)) or ('10.0.0.2', '10.0.0.254'))
     monkeypatch.setattr(launcher, 'stop_relay', lambda session: calls.append(('stop-relay', session)))
     volumes = set()
 
@@ -79,6 +79,26 @@ def test_temp_runs_beside_the_shared_container_under_its_own_names(jail, temp, p
     assert not any(c[0] == 'rm' and c[-1] == shared for c in calls if isinstance(c, tuple))
     assert value(run, '--entrypoint') == ['["/opt/venv/bin/python", "-I", "/opt/agent-environment/session.py"]']
     assert 'localhost/jail:env' in run and '--label' in run and 'jail.temp=1' in run
+
+
+def test_temp_runs_an_acp_agent_without_a_terminal_on_the_clients_streams(jail, temp, monkeypatch, project):
+    launcher, seen = jail.launcher, []
+
+    class Bridge:
+        def __init__(self, project, inside, stdio):
+            seen.append((project, inside, stdio))
+
+        def start(self, command):
+            return launcher.subprocess.Popen(command)
+
+        def finish(self):
+            seen.append('finished')
+    monkeypatch.setattr(launcher.acp, 'Bridge', Bridge)
+    monkeypatch.setattr(launcher.acp, 'claim_stdio', lambda: (7, 8))
+    monkeypatch.setattr(launcher.sys.stdin, 'isatty', lambda: False, raising=False)
+    code, run, _ = temp('grok', 'P', '--acp', '--temp')
+    assert code == 0 and run[-3:] == ['grok', 'agent', 'stdio'] and '-i' in run and '-t' not in run
+    assert seen == [(project, value(run, '--workdir')[0], (7, 8)), 'finished']
 
 
 def test_temp_with_remote_is_refused(temp):
@@ -268,22 +288,24 @@ def test_the_preflight_checks_the_sandbox_with_the_images_codex_and_python(sessi
 
 
 def test_project_code_cant_make_the_preflight_pass(session, tmp_path, monkeypatch):
-    """The probe runs from /workspace, so a pathlib.py (or socket.py, errno.py) planted in the
-    project must not be imported in place of the standard library's, which could exit with success first."""
+    """The probe runs from the active project working directory, so a pathlib.py (or socket.py, errno.py)
+    planted in the project must not be imported in place of the standard library's, which could exit with
+    success first."""
     monkeypatch.setattr(session, 'PREFLIGHT_OK', tmp_path / 'ok')
+    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    monkeypatch.chdir(workspace)
     calls, run = [], subprocess.run
     monkeypatch.setattr(subprocess, 'run', lambda command, **k: calls.append((command, k)) or subprocess.CompletedProcess(command, 0))
     session.preflight(session.IMAGE_VENV)
     command, options = calls[0]
     probe = command[command.index('--') + 1:]
-    assert probe[0] == '/opt/venv/bin/python' and options['cwd'] == '/workspace'
-    workspace = tmp_path / 'workspace'; workspace.mkdir()
+    assert probe[0] == '/opt/venv/bin/python' and options['cwd'] == str(workspace)
     planted = tmp_path / 'planted'
     for name in ('pathlib', 'socket', 'errno'):
         (workspace / f'{name}.py').write_text(f'open({str(planted)!r}, "a").write("{name}"); raise SystemExit(0)\n')
     # The probe itself, run from a folder holding the planted modules: this host's Python in the image's place,
     # and the probe's container paths moved under tmp_path so it touches nothing of this host's.
-    code = probe[-1].replace('/workspace/', f'{workspace}/').replace('/home/agent/', f'{tmp_path}/no-home/')
+    code = probe[-1].replace('/home/agent/', f'{tmp_path}/no-home/')
     ran = run([sys.executable, *probe[1:-1], code], cwd=workspace, capture_output=True, text=True, timeout=30)
     assert not planted.exists(), f"the probe imported the project's {planted.read_text()}.py"
     assert ran.returncode != 0, ran  # the standard library's modules ran the probe, which fails outside a sandbox
@@ -356,7 +378,7 @@ def test_relay_cleanup_steps_each_run_even_when_one_fails(jail, monkeypatch):
         done.append(a[:2])
         if a[0] == 'rm':
             raise subprocess.TimeoutExpired(a, 12)
-        return subprocess.CompletedProcess(a, 0)
+        return subprocess.CompletedProcess(a, 1 if a[1] == 'exists' else 0)
     monkeypatch.setattr(launcher, 'docker', docker)
     folder = launcher.data_dir() / 'sessions/s1'
     folder.mkdir(parents=True)

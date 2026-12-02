@@ -1,5 +1,6 @@
 """Domain policy: reviewed presets, host-only grants and denies, expiry, and live enforcement in the relay."""
 from pathlib import Path
+import fcntl
 import importlib.util
 import json
 import os
@@ -37,12 +38,12 @@ def test_default_presets_keep_exactly_the_previous_allowlist(policy, project):
     assert hosts(policy.compile(project)) == {(h, 443) for h in OLD_DEFAULT}
     _, table = policy.presets()
     for name, preset in table.items():
-        assert preset['about'] and all(d['reason'] and policy.host_port(d['host']) for d in preset['destinations']), name
+        assert preset['about'] and all(d['reason'] and policy.host_port(d.get('host') or d['suffix']) for d in preset['destinations']), name
 
 
 @pytest.mark.parametrize('bad,message', [('*.github.com', 'wildcards'), ('10.0.0.1', 'IP addresses'), ('[::ffff:127.0.0.1]', 'IP addresses'),
                                           ('::1', 'IP addresses'), ('localhost', 'valid public hostname'), ('a..b.com', 'valid public hostname'),
-                                          ('-x.com', 'valid public hostname'), ('x.com:0', 'invalid port'), ('x.com:70000', 'invalid port'),
+                                          ('-x.com', 'valid public hostname'), ('8.8.0x808', 'valid public hostname'), ('x.com:0', 'invalid port'), ('x.com:70000', 'invalid port'),
                                           ('x.com:ab', 'invalid port'), ('1.2.3.4.5', 'valid public hostname'), ('x' * 64 + '.com', 'valid public hostname')])
 def test_only_exact_public_hostnames_are_accepted(policy, bad, message):
     with pytest.raises(ValueError, match=message):
@@ -98,31 +99,34 @@ def test_relay_sees_atomic_replacement_and_fails_closed(tmp_path, monkeypatch, p
     (directory / 'policy.json').write_text('{"destinations": [{"host": 1}')
     with pytest.raises(ValueError, match='policy unavailable'):
         relay.allowed('github.com', 443)
-    (directory / 'policy.json').write_text(json.dumps({'destinations': [{'host': 'x.com', 'port': 443, 'expires': time.time() - 1}]}))
+    (directory / 'policy.json').write_text(json.dumps({'schema': 4, 'mode': 'relay', 'denies': [],
+        'destinations': [{'host': 'x.com', 'port': 443, 'expires': time.time() - 1}]}))
     assert not relay.allowed('x.com', 443)
 
 
-@pytest.mark.parametrize('change', ['host', 'address'])
+@pytest.mark.parametrize('change', ['host', 'open', 'address'])
 def test_revocation_closes_an_established_tunnel_within_a_second(tmp_path, monkeypatch, policy, project, capsys, change):
     from types import SimpleNamespace
 
     relay = load('relay')
     directory = tmp_path / 'relay'; directory.mkdir()
     monkeypatch.setattr(relay, 'POLICY_PATH', directory / 'policy.json')
-    monkeypatch.setattr(relay, 'RECHECK', 0.2)
+    monkeypatch.setattr(relay, 'RECHECK', 0.05)
     def publish(private):
         rule = {'host': 'echo.example.com', 'port': 443, 'private': private}
-        policy.write_atomic(directory / 'policy.json', json.dumps({'destinations': [rule]}))
+        policy.write_atomic(directory / 'policy.json', json.dumps({'schema': 4, 'mode': 'relay', 'denies': [], 'destinations': [rule]}))
 
     if change == 'host':
         policy.allow(project, 'echo.example.com')
         policy.publish(directory, project)
+    elif change == 'open':  # allowed by no row, so only the listed deny can close it
+        policy.publish(directory, project, mode='open')
     else:
         publish(True)
     classify = relay.address_denial
     # Use loopback for transport and classify the two DNS candidates separately.
     def address_denial(address, private):
-        connected = '8.8.4.4' if change == 'host' else '10.0.0.1'
+        connected = '10.0.0.1' if change == 'address' else '8.8.4.4'
         return classify({'127.0.0.1': connected, '127.0.0.2': '8.8.8.8'}[address], private)
 
     monkeypatch.setattr(relay, 'address_denial', address_denial)
@@ -147,7 +151,7 @@ def test_revocation_closes_an_established_tunnel_within_a_second(tmp_path, monke
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', (address, upstream.getsockname()[1]))
                 for address in ('127.0.0.2', '127.0.0.1')]
     monkeypatch.setattr(relay, 'resolve', resolve)
-    sys.path.insert(0, str(ROOT / 'tests'))
+    monkeypatch.syspath_prepend(str(ROOT / 'tests'))
     from test_runtime import hello
     with relay.Server(('127.0.0.1', 0), relay.Relay, clients={'127.0.0.1'}) as server:
         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
@@ -158,9 +162,9 @@ def test_revocation_closes_an_established_tunnel_within_a_second(tmp_path, monke
                 raw = hello('echo.example.com'); client.sendall(raw)
                 got = b''
                 while len(got) < len(raw): got += client.recv(65536)
-                if change == 'host':
+                if change != 'address':
                     policy.deny(project, 'echo.example.com')
-                    policy.publish(directory, project)
+                    policy.publish(directory, project, mode='open' if change == 'open' else 'relay')
                 else:
                     publish(False)
                     assert relay.allowed('echo.example.com', 443)
@@ -175,24 +179,27 @@ def test_revocation_closes_an_established_tunnel_within_a_second(tmp_path, monke
             server.shutdown(); thread.join(2); upstream.close()
     events = [json.loads(l) for l in capsys.readouterr().err.splitlines() if l.startswith('{')]
     assert [e['host'] for e in events] == ['echo.example.com', 'echo.example.com']
-    assert [e['reason'] for e in events] == ['revoked', 'destination denied' if change == 'host' else 'policy changed']
+    assert [e['reason'] for e in events] == ['revoked', 'policy changed' if change == 'address' else 'destination denied']
     assert all(set(e) == {'event', 'host', 'port', 'reason', 'time'} for e in events)  # metadata only
 
 
 
+@pytest.mark.parametrize('mode', ['relay', 'open'])
 @pytest.mark.parametrize('stalled', ['client', 'upstream'])
-def test_revocation_closes_a_tunnel_whose_far_side_stopped_reading(tmp_path, monkeypatch, policy, project, capsys, stalled):
+def test_revocation_closes_a_tunnel_whose_far_side_stopped_reading(tmp_path, monkeypatch, policy, project, capsys, stalled, mode):
     """A send to a peer that stops reading used to block for the 600-second socket timeout
     before the policy was checked again. With one side flooding and the other reading nothing, a deny must still
     close the tunnel within a bounded time."""
     relay = load('relay')
     directory = tmp_path / 'relay'; directory.mkdir()
     monkeypatch.setattr(relay, 'POLICY_PATH', directory / 'policy.json')
-    monkeypatch.setattr(relay, 'RECHECK', 0.2)
-    policy.allow(project, 'flood.example.com'); policy.publish(directory, project)
+    monkeypatch.setattr(relay, 'RECHECK', 0.05)
+    if mode == 'relay':
+        policy.allow(project, 'flood.example.com')
+    policy.publish(directory, project, mode=mode)
     monkeypatch.setattr(relay, 'address_denial', lambda address, private: None)
     upstream = socket.create_server(('127.0.0.1', 0))
-    closed, finished = {}, threading.Event()
+    closed, closed_event, finished = {}, threading.Event(), threading.Event()
     chunk = b'x' * 65536
 
     def flood(sock, who):
@@ -202,6 +209,7 @@ def test_revocation_closes_a_tunnel_whose_far_side_stopped_reading(tmp_path, mon
                 sock.sendall(chunk)
         except OSError:
             closed[who] = time.monotonic()
+            closed_event.set()
 
     def far_end():
         conn, _ = upstream.accept()
@@ -218,7 +226,7 @@ def test_revocation_closes_a_tunnel_whose_far_side_stopped_reading(tmp_path, mon
         if not relay.allowed(host, port): raise ValueError('destination denied')
         return [(socket.AF_INET, socket.SOCK_STREAM, 6, '', upstream.getsockname())]
     monkeypatch.setattr(relay, 'resolve', resolve)
-    sys.path.insert(0, str(ROOT / 'tests'))
+    monkeypatch.syspath_prepend(str(ROOT / 'tests'))
     from test_runtime import hello
     raw = hello('flood.example.com')
     blocked, real_select = threading.Event(), relay.select.select
@@ -244,12 +252,9 @@ def test_revocation_closes_a_tunnel_whose_far_side_stopped_reading(tmp_path, mon
                     threading.Thread(target=flood, args=(client, 'client'), daemon=True).start()
                 blocked.wait(3)  # the relay is waiting to send to a peer whose buffers are full (the old one never says)
                 assert not closed, 'control: the tunnel closed before the deny'
-                policy.deny(project, 'flood.example.com'); policy.publish(directory, project)
+                policy.deny(project, 'flood.example.com'); policy.publish(directory, project, mode=mode)
                 start = time.monotonic()
-                deadline = start + 5
-                while not closed and time.monotonic() < deadline:
-                    time.sleep(0.05)
-                assert closed, 'the revoked tunnel stayed open'
+                assert closed_event.wait(5), 'the revoked tunnel stayed open'
                 assert min(closed.values()) - start < 2.0
                 assert blocked.is_set(), 'the test never made the relay wait on a peer that stopped reading'
         finally:
@@ -281,23 +286,41 @@ def test_allow_updates_running_relays_and_blocked_suggests_without_applying(proj
     assert 'pypi.example.org' not in {r['host'] for r in json.loads((shared / 'policy.json').read_text())['destinations']}
 
 
-def test_a_concurrent_allow_never_undoes_a_deny(policy, project):
+def test_a_concurrent_allow_never_undoes_a_deny(policy, project, monkeypatch):
     """An allow that read the rules before a deny finished must not save its old copy over the deny: each change
     holds the project's rules lock from its read to its save."""
-    real, started = policy.load, threading.Event()
+    real_load, real_flock = policy.load, policy.fcntl.flock
+    started, contending = threading.Event(), threading.Event()
+
+    def probe_flock(file, flags):
+        if threading.current_thread() is not threading.main_thread() and flags == fcntl.LOCK_EX:
+            try:
+                return real_flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                contending.set()
+        return real_flock(file, flags)
+
     def slow_load(p):
-        data = real(p)
+        data = real_load(p)
         if threading.current_thread() is threading.main_thread():
-            started.set(); time.sleep(0.5)  # the deny below tries to run here
+            started.set()
+            assert contending.wait(5), 'the deny neither contended on rules_lock nor finished'
         return data
-    policy.load = slow_load
-    try:
-        other = threading.Thread(target=lambda: started.wait(5) and policy.deny(project, 'github.com'))
-        other.start()
-        policy.allow(project, 'example.com')
-        other.join(5)
-    finally:
-        policy.load = real
-    rules = real(project)
+
+    monkeypatch.setattr(policy.fcntl, 'flock', probe_flock)
+    monkeypatch.setattr(policy, 'load', slow_load)
+
+    def run_deny():
+        try:
+            if started.wait(5):
+                policy.deny(project, 'github.com')
+        finally:
+            contending.set()
+
+    other = threading.Thread(target=run_deny)
+    other.start()
+    policy.allow(project, 'example.com')
+    other.join(5)
+    rules = real_load(project)
     assert any(d['host'] == 'github.com' for d in rules['denies']), 'the deny was lost'
     assert any(g['host'] == 'example.com' for g in rules['grants'])

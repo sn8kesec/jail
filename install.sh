@@ -434,8 +434,12 @@ main() {
     exit 0
   fi
 
-  step "Install Jail from $CHECKOUT (builds its image; the first time takes a few minutes)" \
-    env JAIL_BOOTSTRAP_BIN_ON_PATH="$local_bin_on_path" "$CHECKOUT/bin/jail" setup --from "$CHECKOUT"
+  set -- env JAIL_BOOTSTRAP_BIN_ON_PATH="$local_bin_on_path" "$CHECKOUT/bin/jail" setup --from "$CHECKOUT"
+  # An existing checkout may hold an older Jail, which never asks and does not know the flag.
+  if [ "$YES" = 1 ] && grep -Eqs "(^|\\()[[:space:]]*['\"]--no-prompt['\"]," "$CHECKOUT/containers/launcher.py"; then set -- "$@" --no-prompt; fi
+  what="Install Jail from $CHECKOUT (builds its image; the first time takes a few minutes)"
+  # Setup's own question gets the terminal, not this script's pipe.
+  if [ -n "$TTY" ]; then step "$what" "$@" <"$TTY"; else step "$what" "$@"; fi
   if [ "$PLANNED" -gt 0 ]; then  # a dry run, or nothing to ask on: setup didn't run, so neither does doctor
     if [ "$DRY" = 1 ]; then say "dry run: $PLANNED step(s) above would run, then jail doctor; nothing was changed"; exit 0; fi
     say "no terminal to ask on: jail setup was not run. Run it in a terminal, or with --yes"

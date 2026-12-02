@@ -19,7 +19,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 LIMIT = 10  # seconds before a lock wait counts as a deadlock
-PAUSE = 0.4  # how long one side holds still for the other to slip in
 MODULES = ('cli', 'config', 'launcher', 'jail_env', 'paths', 'podman', 'install', 'network', 'profiles', 'policy',
            'doctor', 'relay')
 
@@ -33,6 +32,8 @@ def jail(monkeypatch):
     monkeypatch.syspath_prepend(str(ROOT / 'containers'))
     saved = {n: sys.modules.pop(n) for n in MODULES if n in sys.modules}
     loaded = SimpleNamespace(**{n: importlib.import_module(n) for n in MODULES})
+    contention_hooks = []
+    loaded._contention_hooks = contention_hooks
 
     def hold(path):  # paths.hold, failing after LIMIT seconds
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -43,16 +44,40 @@ def jail(monkeypatch):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 return lock
             except BlockingIOError:
+                for hook in list(contention_hooks):
+                    hook(path)
                 if time.monotonic() > deadline:
                     lock.close()
                     raise TimeoutError(f'deadlock: {path} not granted in {LIMIT}s') from None
-                time.sleep(0.01)
+                time.sleep(0.002)
     monkeypatch.setattr(loaded.paths, 'hold', hold)
     monkeypatch.setattr(loaded.jail_env, 'hold', hold)
     yield loaded
     for n in MODULES:
         sys.modules.pop(n, None)
     sys.modules.update(saved)
+
+
+def wait_until_blocked_or_done(jail, actor):
+    """Start `actor` and wait until it blocks on hold() or finishes."""
+    ready = threading.Event()
+    real_set = actor.finished.set
+
+    def on_block(path):
+        if threading.current_thread() is actor:
+            ready.set()
+
+    def on_finish():
+        real_set()
+        ready.set()
+
+    actor.finished.set = on_finish
+    jail._contention_hooks.append(on_block)
+    try:
+        actor.start()
+        assert ready.wait(LIMIT), 'actor neither blocked on lock nor finished'
+    finally:
+        jail._contention_hooks.remove(on_block)
 
 
 @pytest.fixture
@@ -125,18 +150,22 @@ class Temp:
     def __init__(self, jail, monkeypatch, project, on_wait=lambda temp: True):
         self.jail, self.project, self.on_wait, self.running, self.folder = jail, project, on_wait, False, None
         self.commands = []
+        self.routes = []
         self.volumes = set()
         launcher = jail.launcher
         for name in ('engine', 'ensure_image'):
             monkeypatch.setattr(launcher, name, lambda *a, **k: None)
         monkeypatch.setattr(launcher, 'limits', lambda: {'memory': 1 << 30, 'pids': 64})
         monkeypatch.setattr(launcher, 'docker', self.docker)
+        monkeypatch.setattr(jail.policy, 'pin_engine', lambda engine: ('mac', 'mac'))
+        monkeypatch.setattr(jail.podman, 'default_route', lambda podman: ('--connection', 'mac'))
         monkeypatch.setattr(launcher.subprocess, 'Popen', self.popen)
         self.monkeypatch = monkeypatch
 
     def docker(self, *args, check=True, **kw):
         args = tuple(map(str, args))
         self.commands.append(args)
+        self.routes.append(self.jail.podman.command_prefix()[1:])
         if args[:2] == ('volume', 'exists'):
             return subprocess.CompletedProcess(args, int(args[-1] not in self.volumes))
         if args[:2] == ('volume', 'create'):
@@ -144,6 +173,8 @@ class Temp:
             self.volumes.add(args[-1])
         if args[:2] == ('volume', 'rm'):
             self.volumes.remove(args[-1])
+        if args[:2] in (('container', 'exists'), ('network', 'exists')):
+            return subprocess.CompletedProcess(args, 1)
         if args[:2] == ('network', 'inspect'):
             return done(json.dumps([{'subnets': [{'subnet': '10.89.0.0/24'}]}]))
         if args[:1] == ('inspect',):
@@ -155,7 +186,7 @@ class Temp:
 
     def popen(self, command, **kw):
         temp = self
-        temp.running = True
+        temp.running, temp.argv = True, command
         temp.folder = next((self.jail.paths.data_dir() / 'sessions').iterdir())
 
         class Child:
@@ -171,7 +202,7 @@ class Temp:
             def wait(self, timeout=None):
                 if temp.on_wait(temp):
                     return 0
-                time.sleep(0.05)
+                time.sleep(0.005)
                 raise subprocess.TimeoutExpired(command, timeout)
         return Child()
 
@@ -195,8 +226,7 @@ def test_a_deny_during_a_temporary_relays_startup_reaches_that_relay(jail, monke
         nonlocal actor
         if path.name == 'project' and 'sessions' in path.parts and actor is None:
             actor = Actor(deny, jail, real_project)
-            actor.start()
-            actor.finished.wait(PAUSE)  # before the fix the deny finished here
+            wait_until_blocked_or_done(jail, actor)  # before the fix the deny finished here
         return real_write(path, text, mode)
     monkeypatch.setattr(jail.policy, 'write_atomic', write_atomic)
 
@@ -224,14 +254,43 @@ def test_a_deny_while_a_temporary_session_runs_is_not_blocked(jail, monkeypatch,
     assert seen == {'blocked': False, 'hosts': seen['hosts']} and 'pypi.org' not in seen['hosts']
 
 
+@pytest.mark.parametrize('flags, mode', [((), 'open'), (('--network', 'relay'), 'relay')])
+def test_a_temporary_relay_runs_in_the_selected_mode_and_keeps_it_through_a_deny(jail, monkeypatch, real_project, flags, mode):
+    config = jail.config.path()
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('version = 1\n[profiles.default]\nnetwork_mode = "open"\n')
+    seen = []
+
+    def on_wait(temp):
+        for step in (lambda: None, lambda: deny(jail, real_project)):
+            step()
+            seen.append(json.loads((temp.folder / 'policy.json').read_text()))
+        return True
+    temp = Temp(jail, monkeypatch, real_project, on_wait)
+    assert temp.run(*flags) == 0
+    assert [p['mode'] for p in seen] == [mode, mode]
+    assert seen[1]['denies'] == [{'host': 'pypi.org', 'port': 443}]
+    relay = next(c for c in temp.commands if c[0] == 'run')
+    assert ('--log' in relay) == (mode == 'open')
+
+
+def test_a_temporary_run_that_waited_out_a_rollback_is_refused(jail, monkeypatch, real_project):
+    monkeypatch.setattr(jail.jail_env, 'installed', lambda root: True)
+    monkeypatch.setattr(jail.jail_env, 'current_name', lambda: 'older')
+    temp = Temp(jail, monkeypatch, real_project)
+    with pytest.raises(ValueError, match='controller changed; rerun'):
+        temp.run()
+    assert not temp.running and not any(c[0] == 'run' for c in temp.commands)
+
+
 def test_a_deny_waits_for_this_projects_temporary_teardown(jail, monkeypatch, real_project):
     """A refresh never publishes into a session folder its teardown is removing."""
     seen, real_stop = {}, jail.launcher.stop_relay
 
     def stop_relay(session):
         seen['actor'] = actor = Actor(deny, jail, real_project)
-        actor.start()
-        seen['during'] = actor.finished.wait(PAUSE)
+        wait_until_blocked_or_done(jail, actor)
+        seen['during'] = actor.finished.is_set()
         real_stop(session)
     monkeypatch.setattr(jail.launcher, 'stop_relay', stop_relay)
     assert Temp(jail, monkeypatch, real_project).run() == 0
@@ -248,6 +307,9 @@ def test_temporary_relay_is_removed_if_the_project_moves(jail, monkeypatch, real
     assert temp.run() == 0
     assert not temp.folder.exists()
     assert 'cleanup step failed' not in capsys.readouterr().err
+    # Every command, from the first launch probe to the last cleanup, goes to the engine that got the relay.
+    assert all(r == ['--connection', 'mac'] for r in temp.routes) and temp.argv[1:3] == ['--connection', 'mac']
+    assert jail.podman._ENGINE_ROUTE.get() is None
 
 
 def test_temporary_run_rechecks_workspace_contents_under_the_gate(jail, monkeypatch, real_project):
@@ -420,12 +482,18 @@ def test_a_temporary_launch_and_a_shared_launch_of_one_project_never_deadlock(ja
     """The shared start holds the project lock and is about to take the launch gate when the temporary launch
     begins. The temporary launch must queue on the project lock, not take the gate first."""
     env = jail.jail_env
-    order, holding = [], threading.Event()
+    order, holding, contended = [], threading.Event(), threading.Event()
     real_gate = env.launch_gate
+
+    def on_block(path):
+        if threading.current_thread() is threading.main_thread():
+            contended.set()
+
+    jail._contention_hooks.append(on_block)
 
     def gate(*a, **k):
         holding.set()
-        time.sleep(PAUSE)  # the temporary launch tries its locks now
+        assert contended.wait(LIMIT), 'the temporary launch never contended on project_lock'
         return real_gate(*a, **k)
     monkeypatch.setattr(env, 'launch_gate', gate)
     monkeypatch.setattr(env, 'docker', lambda *a, **k: done())
@@ -436,11 +504,17 @@ def test_a_temporary_launch_and_a_shared_launch_of_one_project_never_deadlock(ja
     monkeypatch.setattr(env, 'start_locked', lambda *a, **k: order.append('shared'))
     env.DEFAULT_STATE.mkdir(parents=True, exist_ok=True)
     shared = Actor(env.ensure, real_project, env.DEFAULT_STATE)
-    shared.start()
-    assert holding.wait(LIMIT)
-    temp = Temp(jail, monkeypatch, real_project, lambda temp: order.append('temp') or True)
-    assert temp.run() == 0
-    shared.result()
+    try:
+        shared.start()
+        assert holding.wait(LIMIT)
+        temp = Temp(jail, monkeypatch, real_project, lambda temp: order.append('temp') or True)
+        try:
+            assert temp.run() == 0
+        finally:
+            contended.set()
+        shared.result()
+    finally:
+        jail._contention_hooks.remove(on_block)
     assert order == ['shared', 'temp']
 
 
@@ -452,7 +526,8 @@ def test_a_deny_during_the_handshake_stops_the_first_upstream_write(jail, monkey
 
     def publish(hosts):
         temp = tmp_path / 'next.json'
-        temp.write_text(json.dumps({'destinations': [{'host': h, 'port': 443} for h in hosts]}))
+        temp.write_text(json.dumps({'schema': 4, 'mode': 'relay', 'denies': [],
+                                    'destinations': [{'host': h, 'port': 443} for h in hosts]}))
         os.replace(temp, policy)  # a new inode, as the host's atomic replace makes
     publish(['gateway.test'])
     monkeypatch.setattr(relay, 'POLICY_PATH', policy)
@@ -494,7 +569,7 @@ def test_claude_remote_start_waits_for_the_process_to_appear(jail, tmp_path, lau
     scripts = {
         'pgrep': 'test -f "$REMOTE_READY"',
         'setsid': 'exec "$@"',
-        'claude': ('sleep 0.3; touch "$REMOTE_READY"; '
+        'claude': ('sleep 0.15; touch "$REMOTE_READY"; '
                    'for n in $(seq 30); do test ! -e "$REMOTE_STOP" || exit; sleep 0.1; done')
         if launches else 'exit 1',
         'seq': 'for n in 1 2 3 4 5 6 7 8 9 10; do echo "$n"; done',
@@ -519,12 +594,13 @@ class World:
     ensure, start_locked, stop, set_apps and remote_control."""
 
     def __init__(self, jail, monkeypatch, project):
-        self.env = env = jail.jail_env
+        self.jail, self.env = jail, jail.jail_env
+        env = self.env
         self.project, self.state = project, env.DEFAULT_STATE.resolve()
         self.state.mkdir(parents=True, exist_ok=True)
         self.tag, self.name, self.relay, self.bridge, self.network = env.names(project)
         self.containers, self.processes, self.lock = set(), set(), threading.Lock()
-        self.home = None
+        self.home, self.labels = None, {}
         for name in ('engine', 'ensure_engine', 'prepare_accounts'):
             monkeypatch.setattr(env, name, lambda *a, **k: None)
         monkeypatch.setattr(env, 'controller_image', lambda: 'img')
@@ -564,6 +640,7 @@ class World:
                 name = args[args.index('--name') + 1]
                 self.containers.add(name)
                 if name == self.name:
+                    self.labels = dict(v.split('=', 1) for k, v in zip(args, args[1:]) if k == '--label' and '=' in v)
                     self.home = next(x.split(',')[1].removeprefix('src=') for x in args if x.endswith(',dst=/home/agent'))
             elif args[:2] == ('rm', '-f'):
                 self.containers.discard(args[2])
@@ -580,7 +657,7 @@ class World:
         ports = {'2222/tcp': [{'HostIp': '127.0.0.1', 'HostPort': '40222'}]}
         mounts = [{'Destination': '/home/agent', 'Source': self.home}] if name == self.name else []
         return {'Id': name, 'State': {'Running': True}, 'Image': '', 'Mounts': mounts,
-                'Config': {'Labels': {self.env.VERSION_LABEL: self.env.VERSION}},
+                'Config': {'Labels': self.labels},
                 'NetworkSettings': {'Networks': networks, 'Ports': ports}}
 
     def registered(self):
@@ -617,8 +694,7 @@ def test_apps_on_and_apps_off_end_as_one_after_the_other(world, monkeypatch):
         nonlocal actor
         if on and actor is None:
             actor = Actor(world.off)
-            actor.start()
-            actor.finished.wait(PAUSE)
+            wait_until_blocked_or_done(world.jail, actor)
         return real_set(project, state, on)
     monkeypatch.setattr(env, 'set_apps', set_apps)
     env.run('codex', world.project, world.state, apps=True)
@@ -639,8 +715,7 @@ def test_a_start_during_apps_offs_stop_waits_for_the_whole_stop(world, monkeypat
         if tuple(args[:3]) == ('rm', '-f', world.bridge) and starting is None:
             real_docker(*args, **kw)
             starting = Actor(env.ensure, world.project, world.state)
-            starting.start()
-            starting.finished.wait(PAUSE)
+            wait_until_blocked_or_done(world.jail, starting)
             return done()
         return real_docker(*args, **kw)
     monkeypatch.setattr(env, 'docker', docker)
@@ -658,8 +733,7 @@ def test_remote_control_on_and_off_end_as_one_after_the_other(world, monkeypatch
         nonlocal actor
         if actor is None:
             actor = Actor(env.remote_control, world.project, world.state, 'off', ('claude',))
-            actor.start()
-            actor.finished.wait(PAUSE)  # before the fix the off finished here, with nothing to stop yet
+            wait_until_blocked_or_done(world.jail, actor)  # before the fix the off finished here, with nothing to stop yet
         return real_start(project, tools)
     monkeypatch.setattr(env, 'start_remote', start_remote)
     env.remote_control(world.project, world.state, 'on', ('claude',))
@@ -933,8 +1007,7 @@ def test_an_off_during_a_start_that_read_the_switch_stops_what_the_start_starts(
         real_link(*a, **k)
         if actor is None:
             actor = Actor(env.remote_control, world.project, world.state, 'off', ('claude',))
-            actor.start()
-            actor.finished.wait(PAUSE)
+            wait_until_blocked_or_done(world.jail, actor)
     monkeypatch.setattr(env, 'link_ssh', link_ssh)
     env.ensure(world.project, world.state)
     actor.result()
@@ -1149,22 +1222,35 @@ def test_ensure_engine_serializes_concurrent_vm_starts_with_machine_lock(jail, m
     monkeypatch.setattr(env, 'harden_podman_machine_subids', lambda machine=None: hardened.append(machine) or True)
 
     errors = []
+    contended = threading.Event()
 
     def worker():
         try:
             env.ensure_engine()
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
+        finally:
+            if threading.current_thread() is second:
+                contended.set()
 
     first = threading.Thread(target=worker)
     second = threading.Thread(target=worker)
-    first.start()
-    assert started.wait(5)
-    second.start()
-    time.sleep(0.1)
-    release.set()
-    first.join(5)
-    second.join(5)
+
+    def on_block(path):
+        if threading.current_thread() is second:
+            contended.set()
+
+    jail._contention_hooks.append(on_block)
+    try:
+        first.start()
+        assert started.wait(5)
+        second.start()
+        assert contended.wait(LIMIT)
+        release.set()
+        first.join(5)
+        second.join(5)
+    finally:
+        jail._contention_hooks.remove(on_block)
     assert not errors
     assert starts == ['podman-machine-default']
     assert hardened == ['podman-machine-default']

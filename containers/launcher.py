@@ -28,6 +28,7 @@ if sys.version_info < (3, 12):
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import acp  # noqa: E402
 import cli  # noqa: E402
 import config  # noqa: E402
 from engine import EngineCommandError, default_engine  # noqa: E402
@@ -36,6 +37,7 @@ import validate  # noqa: E402
 from install import (  # noqa: E402
     GIT_UPSTREAM_REMEDY,
     IMAGES,
+    VARIANTS,
     attempt_tags,
     engine_key,
     read_journal,
@@ -51,6 +53,7 @@ from install import (  # noqa: E402
     legacy_tags,
     made_tags,
     promote_snapshot,
+    remove_leftover_stages,
     remove_older_snapshots,
     set_made_tags,
     snapshot_tags,
@@ -63,8 +66,10 @@ from install import (  # noqa: E402
     previous_name,
     record_images,
     mirror_git,
+    official_target,
     record_source,
     redact_sources,
+    refuse_other_target,
     recorded_images,
     recorded_source,
     stage_commit,
@@ -100,14 +105,15 @@ from paths import (  # noqa: E402
 )
 from podman import (  # noqa: E402
     docker,
+    engine_operation,
     harden_podman_machine_subids,
 )
+from session import HARNESSES, TOOLS  # noqa: E402
 
 # Codex's bubblewrap sandbox mounts its own /dev/pts, which SELinux denies to ordinary
 # containers (container_t). container_engine_t is SELinux's type for running a sandbox inside a
 # container: SELinux stays enforcing. Podman ignores it on hosts without SELinux.
 CODEX_LABEL = 'label=type:container_engine_t'
-TOOLS = ('claude', 'codex', 'shell', 'exec')
 
 
 def backend():
@@ -231,13 +237,14 @@ def project_target(project):
     return None if text == '/' or any(text == r or text.startswith(r + '/') for r in RESERVED) else text
 
 
-NETWORKS = ('relay', 'none', 'unrestricted')
+NETWORKS = ('relay', 'open', 'none', 'unrestricted')
+WIDER = ('none', 'relay', 'open', 'unrestricted')  # each reaches more than the one before
 PROXY = 'http://agent-proxy:3128'
 
 
 def network_mode(network):
     if network not in NETWORKS:
-        raise ValueError('Select relay, none or unrestricted networking')
+        raise ValueError('Select relay, open, none or unrestricted networking')
     return network
 
 
@@ -315,7 +322,7 @@ def plan(
             outside_protected(p, 'Configuration input')
             outside_credentials(p, 'Configuration input')
             if not p.is_file():
-                raise ValueError('Explicit configuration input missing')
+                raise ValueError(f'Explicit configuration input missing: {p} is not a file')
             mounts.append({'type': 'bind', 'source': str(p), 'target': target, 'read_only': True})
     env = {k: os.environ[k] for k in ('TERM', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION') if os.environ.get(k)}
     env.update(
@@ -340,12 +347,14 @@ def plan(
     }
     if network == 'none':
         service['network_mode'] = 'none'
-    if network == 'relay':
+    if network in ('relay', 'open'):
         # Same egress as the shared project container: an internal network with no route out, and the
-        # allowlist relay as its only exit. The relay's address is filled in at launch.
+        # relay as its only exit. The relay's address is filled in at launch.
         env.update(
             HTTPS_PROXY=PROXY, HTTP_PROXY=PROXY, https_proxy=PROXY, http_proxy=PROXY, NO_PROXY='localhost,127.0.0.1'
         )
+        if network == 'open':
+            env['NODE_USE_ENV_PROXY'] = '1'  # without it, Node's own fetch never asks the relay
         service['networks'] = {'jail': {'ipv4_address': '<agent address, set at launch>'}}
         service['extra_hosts'] = ['agent-proxy:<relay address, set at launch>']
         doc['networks'] = {'jail': {'name': session + '-net', 'external': True}}
@@ -367,6 +376,9 @@ SEED_FILES = ('settings.json', 'config.toml')  # what session.init_profile reads
 SESSION_ENTRY = '["/opt/venv/bin/python", "-I", "/opt/agent-environment/session.py"]'
 
 
+TEMP_USER = ('--user=1001:1001', '--userns=keep-id:uid=1001,gid=1001')  # the image's agent is the engine's user
+
+
 def run_args(doc, name, extra_env=()):
     """The `podman run` arguments for a --temp container, from its launch plan: the same hardening as before
     (read-only root, no capabilities, no privilege gain, Jail's user namespace) on the shared image, whose
@@ -379,8 +391,7 @@ def run_args(doc, name, extra_env=()):
         '--read-only',
         '--cap-drop=ALL',
         '--security-opt=no-new-privileges',
-        '--user=1001:1001',
-        '--userns=keep-id:uid=1001,gid=1001',
+        *TEMP_USER,
         '--tmpfs=/tmp:rw,nosuid,nodev,size=512m',
     ]
     for option in service.get('security_opt', []):
@@ -408,14 +419,16 @@ def run_args(doc, name, extra_env=()):
     ]
     for m in service['volumes']:
         words += mount(m['source'], m['target'], m['read_only'], resolve_source=False)
+    for target, path in service.get('managed_files', {}).items():
+        words += mount(path, target, True)
     for key, value in [*service['environment'].items(), *extra_env]:
         words += ['-e', f'{key}={value}']
     words += ['--workdir', service['working_dir'], '--entrypoint', SESSION_ENTRY, service['image'], *service['command']]
     return words
 
 
-def start_relay(session, project, profile=None):
-    """The one-off container's egress: an internal network and the allowlist relay, both labelled for this
+def start_relay(session, project, profile=None, mode='relay', strict=False):
+    """The one-off container's egress: an internal network and the relay, in this mode, both labelled for this
     session. The relay reaches out through the session's own egress network, not Podman's shared default one,
     and serves only the agent's address on the internal network. Returns (the relay's
     address, the agent's)."""
@@ -423,7 +436,10 @@ def start_relay(session, project, profile=None):
 
     state = data_dir() / 'sessions' / session
     state.mkdir(parents=True, mode=0o700)
-    relay_policy.publish(state, project, profile=profile)
+    relay_policy.publish(state, project, profile=profile, mode=mode, strict=strict)
+    relay_policy.require_strict(state, strict)
+    log = relay_policy.make_log_dir(project) if mode == 'open' else None
+    relay_policy.note_engine(state, backend())
     label = f'jail.session={session}'
     net = session + '-net'
     relay = session + '-relay'
@@ -443,12 +459,15 @@ def start_relay(session, project, profile=None):
         '--memory=256m',
         '--label',
         label,
-        '--user=1001:1001',
+        # The engine's user, through the agent's own ID mapping: another one would make Podman copy the image.
+        *TEMP_USER,
         *mount(state, '/run/relay-policy', True),
+        *(mount(log, '/run/relay-log') if log else []),
         '--entrypoint=/opt/venv/bin/python',
         image_for('env', ROOT),
         '-I',
         '/opt/agent-environment/relay.py',
+        *(['--log', f'/run/relay-log/{session}.jsonl'] if log else []),
         '--client',
         client,
     )
@@ -525,13 +544,49 @@ def github_command(args):
     return 0
 
 
+@engine_operation()
+def forget_session(session):
+    """Remove the session's policy folder once the engine it ran on confirms its containers are gone (exit code 1;
+    anything else is no answer). Until then the folder is how jail rollback finds them."""
+    import policy
+
+    folder = data_dir() / 'sessions' / session
+    recorded = policy.relay_engines(folder)
+    if recorded:
+        here = policy.pin_engine(backend())[0]
+        # An engine nobody can identify is the recorded one only for the run itself, whose environment names it.
+        # Any other command has refused this record by now.
+        named = any(map(os.environ.get, ('JAIL_PODMAN_CONNECTION', 'CONTAINER_HOST', 'CONTAINER_CONNECTION')))
+        if set(recorded) != {here} or not (here or named):
+            raise ValueError(
+                f'{session} ran on another Podman connection, or on one Jail cannot identify, so the record in {folder} '
+                'stays. Once nothing of it runs any more, remove that folder'
+            )
+    left = [
+        name
+        for kind, name in (
+            ('container', session),
+            ('container', session + '-relay'),
+            ('network', session + '-net'),
+            ('network', session + '-out'),
+        )
+        if backend().run(kind, 'exists', name, check=False).returncode != 1
+    ]
+    if left:
+        raise ValueError(f'{", ".join(left)} may still exist, so the record in {folder} stays')
+    # Before the policy goes, which is how a rollback finds a folder whose record the next start can't read.
+    (folder / policy.FORM_NAME).unlink(missing_ok=True)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+@engine_operation()
 def stop_relay(session):
     # Only what this session created: its relay container, network and policy file, each attempted on its own.
     for step in (
         lambda: backend().remove_container(session + '-relay', force=True, check=False),
         lambda: backend().remove_network(session + '-net', check=False),
         lambda: backend().remove_network(session + '-out', check=False),
-        lambda: shutil.rmtree(data_dir() / 'sessions' / session, ignore_errors=True),
+        lambda: forget_session(session),
     ):
         try:
             step()
@@ -600,11 +655,38 @@ def build_image(image, target='env', root=None):
     )
 
 
+@engine_operation()
+def build_variant(target, image=None):
+    """Build an official variant other than the bundled image. Its tag moves only once the new image passes the
+    checks a setup makes."""
+    import images
+
+    store = images.image_store()  # before the build, so one that could not be recorded never starts
+    image = image or f'localhost/jail:{target}'
+    attempt = f'localhost/jail-build:{target}-{uuid.uuid4().hex[:12]}'
+    try:
+        if build_image(attempt, target):
+            raise ValueError('Image build failed')
+        built = image_id(attempt)
+        problems = validate.image(built, target, ROOT)
+        if problems:
+            raise ValueError(f'the {target} image failed its checks:\n  ' + '\n  '.join(problems))
+        images.record_build(built, target, store)
+        backend().tag_image(built, image)
+    finally:
+        if image_id(attempt):
+            untag(attempt)
+    print(f'jail: built {image}', file=sys.stderr)
+    return 0
+
+
 def ensure_image(image):
     if backend().image_exists(image):
         return
     if image != IMAGES['env']:
-        raise ValueError(f'Image {image} not found; run jail setup')
+        variant = official_target(image)
+        remedy = f'jail build --target {variant}' if variant not in (None, 'env') else 'jail setup'
+        raise ValueError(f'Image {image} not found; run {remedy}')
     with launch_lock():
         refuse_legacy_roots()
         refuse_legacy_containers(running_containers(backend()))
@@ -725,10 +807,11 @@ def setup(args):
     source = getattr(args, 'source', None) or (None if installed(ROOT) else ROOT)
     podman_machine()
     harden_podman_machine_subids()
-    engine()
-    check_vm()
-    print('jail: Podman OK', file=sys.stderr)
-    with install_lock():
+    with install_lock(), engine_operation():
+        engine()
+        check_vm()
+        print('jail: Podman OK', file=sys.stderr)
+        first = current_name() is None
         commit = getattr(args, 'commit', None)  # jail update: one exact commit from Jail's mirror
         # What jail update showed was relative to this version and source; another setup, update or rollback may
         # have changed either while it asked, or while it waited for this lock.
@@ -782,10 +865,13 @@ def setup(args):
             elif source:
                 record_source(name, record)
             replaced = set() if created else legacy_tags(name)
+            import images
             import jail_env
 
             with launch_lock():
                 jail_env.refuse_broker_rollback(root)
+                images.refuse_rollback(root, jail_env.DEFAULT_STATE)
+                readable_config(name, 'jail setup')
                 record_images(name, ids)  # for a rebuild of the current snapshot this is the commit point
                 switch_controller(name)
         except BaseException:
@@ -797,6 +883,7 @@ def setup(args):
             tidy('removing unneeded image tags', remove_unneeded_tags)
         tidy('reporting replaced image tags', lambda: report_legacy(replaced - legacy_tags(name)))
         tidy('removing older versions', remove_older_versions)
+        tidy('removing interrupted installs', remove_leftover_stages)
         tidy('keeping the installed images', keep_installed_images)
         tidy('removing unneeded image tags', remove_unneeded_tags)
         tidy('tagging the new image', lambda: add_live_tags(ids))
@@ -806,6 +893,8 @@ def setup(args):
     bindir = link_command()
     if not bootstrap_bin_on_path:
         ensure_path(bindir)
+    if first and not commit and not getattr(args, 'no_prompt', False):  # jail update never asks
+        cli.first_profile()
     print(
         'jail: ready. In any project folder run: jail claude -i   (or: jail codex -i, jail shell). Add --apps for Claude Desktop and the ChatGPT app.',
         file=sys.stderr,
@@ -963,8 +1052,8 @@ def update(args):
     return code
 
 
-def readable_config(name):
-    """Refuse a rollback to a version that can't read today's ~/.config/jail/config.toml (a setting it
+def readable_config(name, again='jail rollback'):
+    """Refuse a switch to a version that can't read today's ~/.config/jail/config.toml (a setting it
     doesn't know yet makes every command fail there), checked with that version's own parser."""
     if not config.path().is_file():
         return
@@ -980,41 +1069,115 @@ def readable_config(name):
         reason = (result.stderr.strip().splitlines() or ['unknown error'])[-1]
         raise ValueError(
             f'{name} can\'t read {config.path()} ({reason}); nothing was changed. Remove what it doesn\'t know '
-            '(keep a copy to put back after you update again), then run jail rollback again'
+            f'(keep a copy to put back after you update again), then run {again} again'
+            + (
+                '. Stop the projects that use that setting first (jail stop): without it their next start, also by a '
+                'desktop app, may reach other hosts'
+                if 'network_' in reason
+                else ''
+            )
         )
 
 
+def readable_rules(name):
+    """Refuse a rollback to a version that can't read a project's saved suffix rules: its every start there would
+    fail, and a deny it can't read must not be dropped for it."""
+    import policy
+
+    rules = policy.suffix_rules()
+    if not rules:
+        return
+    check = 'import sys; sys.path.insert(0, sys.argv[1]); import policy; policy.covers'
+    containers = controller_dir() / name / 'containers'
+    result = subprocess.run([sys.executable, '-I', '-c', check, str(containers)], capture_output=True, timeout=60)
+    if result.returncode:
+        raise ValueError(
+            f"{name} can't read these saved subdomain rules; nothing was changed. Each command drops that rule alone; "
+            'dropping a deny lets through what something else allows there. Run those you accept, then jail rollback:\n'
+            + '\n'.join(
+                f'  jail net drop {shlex.quote(rule)} --project {shlex.quote(project)}   # {what}'
+                for project, rule, what in dict.fromkeys((project, rule, what) for project, rule, _, what in rules)
+            )
+        )
+
+
+def policy_form(name):
+    """That version's policy.POLICY_FORM, or 0 for one that doesn't say."""
+    check = 'import sys; sys.path.insert(0, sys.argv[1]); import policy; print(policy.POLICY_FORM)'
+    containers = controller_dir() / name / 'containers'
+    try:
+        result = subprocess.run([sys.executable, '-I', '-c', check, str(containers)], capture_output=True, timeout=60)
+        return max(int(result.stdout), 0) if result.returncode == 0 else 0
+    except (subprocess.TimeoutExpired, ValueError):
+        return 0
+
+
+def keeps_policies(name):
+    """Whether that version refreshes the relays there are now without losing a rule or their mode: its form has to
+    reach the one recorded with each relay, whichever checkout started it, and that of the installed version."""
+    import network
+    import policy
+
+    installed = current_name()
+    newest = policy_form(installed) if installed else policy.POLICY_FORM
+    try:
+        recorded = [policy.recorded_form(folder) for folder in network.rollback_folders()]
+    except (OSError, ValueError):
+        return False
+    # An installed version that doesn't say may be newer than any number known here.
+    return bool(newest) and policy_form(name) >= max(policy.POLICY_FORM, newest, *recorded)
+
+
+@engine_operation()
 def rollback(args=None):
     """Switch back to the previous snapshot and the images recorded with it, in one step: the installed
-    runtime takes its images from the current snapshot's record."""
-    with install_lock(), launch_lock():
-        name = previous_name()
-        import jail_env
+    runtime takes its images from the current snapshot's record. For a version that can't keep the relays' policies,
+    containers whose policy isn't the oldest form are stopped first, under their project locks, which come before the launch lock."""
+    import images
+    import jail_env
+    import network
 
+    def checked_images(name):
         jail_env.refuse_broker_rollback(controller_dir() / name)
+        images.refuse_rollback(controller_dir() / name, jail_env.DEFAULT_STATE)
         readable_config(name)
+        readable_rules(name)
         ids = recorded_images(name)
         if not ids:
             raise ValueError(f'{name} has no record of its images, so it can\'t be restored; nothing was changed')
         missing = [k for k, i in ids.items() if not backend().image_exists(i)]
         if missing:
             raise ValueError(f'the images of {name} are gone ({", ".join(missing)}); nothing was changed')
-        # First, so a version that reads the tag starts on its own image; the current one ignores the tag.
-        moved = {}
-        try:
-            for kind, image_id in ids.items():
-                moved[kind] = (
-                    backend().run('image', 'inspect', '--format', '{{.Id}}', IMAGES[kind], check=False).stdout.strip()
-                )
-                backend().tag_image(image_id, IMAGES[kind])
-        except BaseException:
-            for kind, image_id in moved.items():  # put each back, or remove one that didn't exist before
-                if image_id:
-                    backend().tag_image(image_id, IMAGES[kind], check=False)
-                else:
-                    untag(IMAGES[kind])
-            raise
-        rollback_controller()
+        return ids
+
+    with install_lock():
+        checked_images(previous_name())
+        keeps = keeps_policies(previous_name())
+        if not keeps:
+            network.stop_for_rollback(stop_relay, lambda: checked_images(previous_name()))
+        with launch_lock():  # nothing starts from here on
+            # Asked again: a start that came between may have recorded a newer form.
+            if network.rollback_folders() and not keeps_policies(previous_name()):
+                raise ValueError('a project started meanwhile; run jail rollback again')
+            ids = checked_images(previous_name())
+            # First, so a version that reads the tag starts on its own image; the current one ignores the tag.
+            moved = {}
+            try:
+                for kind, image_id in ids.items():
+                    moved[kind] = (
+                        backend()
+                        .run('image', 'inspect', '--format', '{{.Id}}', IMAGES[kind], check=False)
+                        .stdout.strip()
+                    )
+                    backend().tag_image(image_id, IMAGES[kind])
+            except BaseException:
+                for kind, image_id in moved.items():  # put each back, or remove one that didn't exist before
+                    if image_id:
+                        backend().tag_image(image_id, IMAGES[kind], check=False)
+                    else:
+                        untag(IMAGES[kind])
+                raise
+            rollback_controller()
     print('jail: images restored too; running containers keep theirs until they restart (jail stop)', file=sys.stderr)
     return 0
 
@@ -1023,7 +1186,9 @@ def main():
     p = argparse.ArgumentParser(
         prog='jail',
         description=__doc__,
-        epilog='jail claude|codex|shell|exec [project] [-i] [--apps] [--remote] [-- arguments]: jail claude and jail codex start the project\'s container; -i opens the tool in it; --apps connects Claude Desktop and the ChatGPT app; --remote turns on Remote Control. jail shell and jail exec run in that container. jail claude --help lists every option.',
+        epilog='jail '
+        + '|'.join(TOOLS)
+        + ' [project] [-i] [--apps] [--remote] [-- arguments]: jail claude and jail codex start the project\'s container; -i opens the tool in it; --apps connects Claude Desktop and the ChatGPT app; --remote turns on Remote Control. The other verbs run in that container; --acp, as in jail grok --acp, runs a harness as an ACP agent for a client on this computer. jail claude --help lists every option.',
     )
     sub = p.add_subparsers(dest='action', required=True)
     setup_parser = sub.add_parser(
@@ -1038,6 +1203,9 @@ def main():
     )
     setup_parser.add_argument(
         '--allow-dirty', action='store_true', help='install uncommitted changes from the checkout'
+    )
+    setup_parser.add_argument(
+        '--no-prompt', action='store_true', help='keep the standard template on a first install, without asking'
     )
     sub.add_parser('link', help='put jail on PATH (no build)')
     sub.add_parser('ps', help='list running Jail containers')
@@ -1088,16 +1256,17 @@ def main():
     for sp in (b, seed_settings, *[gh_sub.choices[n] for n in ('status', 'off')]):
         sp.add_argument('--project', default='.')
     build = sub.add_parser('build')
-    build.add_argument('--image')
+    build.add_argument('--image', help='name the image this instead of localhost/jail:TARGET')
+    build.add_argument('--target', choices=VARIANTS, default='env', help='the official image to build (default: env)')
     build.add_argument('--connection')
-    run = sub.add_parser('run', prog='jail')  # internal: reached only through jail claude, codex, shell and exec
-    run.add_argument('tool', choices=('claude', 'codex', 'shell', 'exec'))
+    run = sub.add_parser('run', prog='jail')  # internal: reached only through the tool verbs
+    run.add_argument('tool', choices=TOOLS)
     run.add_argument('project', nargs='?', default='.')
     run.add_argument(
         '--network',
-        choices=('relay', 'none', 'unrestricted'),
-        default='relay',
-        help='relay (default): only allowlisted HTTPS destinations; none: no network; unrestricted: direct access',
+        choices=NETWORKS,
+        help='relay: only allowlisted HTTPS destinations; open: any public HTTPS host; none: no network; '
+        "unrestricted: direct access (default: the profile's network_mode, else relay)",
     )
     run.add_argument(
         '--profile', help='this run only; otherwise the project\'s profile from ~/.config/jail/config.toml'
@@ -1116,7 +1285,7 @@ def main():
     )
     run.add_argument('--fresh-home', action='store_true', help='--temp with a throwaway home, removed on exit')
     run.add_argument('--volume', help='--temp with this existing home volume (jail-<id>-home)')
-    run.add_argument('-i', '--interactive', action='store_true', help='open Claude Code or Codex in the container')
+    run.add_argument('-i', '--interactive', action='store_true', help='open the tool in the container')
     run.add_argument(
         '--apps',
         action='store_true',
@@ -1126,6 +1295,11 @@ def main():
         '--remote',
         action='store_true',
         help='also turn on Remote Control for this tool (Claude app / ChatGPT app); stays on until jail stop --remote',
+    )
+    run.add_argument(
+        '--acp',
+        action='store_true',
+        help='run the harness as an ACP agent on stdin and stdout, without access to host files or terminals',
     )
     run.add_argument('--login', action='store_true', help='jail codex --login: sign Codex in for this profile')
     run.add_argument(
@@ -1142,25 +1316,77 @@ def main():
     new = prof_sub.add_parser('new', help='add a profile to config.toml and create its home')
     new.add_argument('name')
     new.add_argument('--settings-dir', help='seed it with settings.json and/or config.toml from this folder')
+    new.add_argument('--template', help='start from a reviewed set of settings; see: jail profile templates')
+    new.add_argument('--provider', help='allow one model provider and name its key file; see: jail profile providers')
+    prof_sub.add_parser('providers', help='the provider presets Jail ships, with their hosts')
+    prof_sub.add_parser('templates', help='the profile templates Jail ships, with what each sets and its main risk')
     use = prof_sub.add_parser('use', help='make a project use a profile (saved in config.toml)')
     use.add_argument('name')
     use.add_argument('project', nargs='?', default='.')
-    net = sub.add_parser('net', help="the relay's network rules for a project (allow, deny, show, blocked)")
+    img = sub.add_parser('image', help='show or change the image a project runs, and record custom images')
+    img_sub = img.add_subparsers(dest='image_action', required=True)
+    img_sub.add_parser('show', help="the project's image choice and what runs now")
+    img_use = img_sub.add_parser('use', help='switch a project to another image, after checking it starts')
+    img_use.add_argument('target', type=cli.image_target, help=f'{", ".join(VARIANTS)}, or the name of a custom image')
+    img_use.add_argument('--restart', action='store_true', help='replace the container even if something runs in it')
+    for sp in img_sub.choices.values():
+        sp.add_argument('project', nargs='?', default='.')
+    img_base = img_sub.add_parser('base', help='print the ID of an official image, to build a custom one from')
+    img_base.add_argument('variant', nargs='?', default='env', choices=VARIANTS)
+    img_add = img_sub.add_parser('add', help='check a local image built from an official one, and record it')
+    img_add.add_argument('name')
+    img_add.add_argument('image', help="a name or ID in the selected engine's store; Jail pulls and builds nothing")
+    img_sub.add_parser('list', help='the official images and the recorded custom ones')
+    img_sub.add_parser('remove', help='forget a recorded image no project has chosen').add_argument('name')
+    for sp in img_sub.choices.values():
+        sp.add_argument('--connection')
+    trees = sub.add_parser('worktree', help="Git worktrees of a project that its container mounts beside it")
+    trees_sub = trees.add_subparsers(dest='worktree_action', required=True)
+    for name, text in (
+        ('list', "the repository's worktrees, and which are mounted"),
+        ('add', 'mount a worktree, writable, where it is on this computer'),
+        ('remove', 'stop mounting a worktree'),
+        ('unlock', "remove the locks Jail put on worktrees outside the project"),
+    ):
+        sp = trees_sub.add_parser(name, help=text)
+        if name in ('add', 'remove'):
+            sp.add_argument('path')
+        if name == 'add':
+            sp.add_argument('--yes', action='store_true', help='approve this folder without asking')
+            sp.add_argument(
+                '--no-locks',
+                action='store_true',
+                help='remove existing Jail prune locks for the repository and add none',
+            )
+        sp.add_argument('--project', default='.')
+        sp.add_argument('--connection')
+    net = sub.add_parser('net', help="the relay's network rules for a project (allow, deny, show, blocked, log, drop)")
     net_sub = net.add_subparsers(dest='net_action', required=True)
     for name, text in (
         ('allow', 'allow a preset or host:port'),
         ('deny', 'deny a preset or host:port; wins over presets and grants'),
         ('show', 'the destinations the relay allows'),
         ('blocked', 'destinations it refused recently'),
+        ('log', 'connections allowed in open mode'),
+        ('drop', 'forget the saved rules of one subdomain suffix, such as *.example.org'),
     ):
         sp = net_sub.add_parser(name, help=text)
         if name in ('allow', 'deny'):
-            sp.add_argument('target', help='preset name (see containers/presets.json) or exact host[:port]')
+            sp.add_argument(
+                'target',
+                nargs='?' if name == 'allow' else None,
+                help='preset name (see containers/presets.json) or exact host[:port]',
+            )
+        if name == 'drop':
+            sp.add_argument(
+                'target', help='the suffix as jail net show prints it, quoted and without the port: "*.example.org"'
+            )
         if name == 'allow':
+            sp.add_argument('--blocked', action='store_true', help='pick from the hosts refused recently')
             sp.add_argument('--for', dest='duration', help='temporary grant, such as 30m, 2h or 1d')
         if name == 'deny':
             sp.add_argument('--remove', action='store_true', help='remove a deny instead of adding one')
-        if name in ('show', 'blocked'):
+        if name in ('show', 'blocked', 'log'):
             sp.add_argument('--json', action='store_true')
         sp.add_argument('--project', default='.')
         sp.add_argument('--connection')
@@ -1168,6 +1394,9 @@ def main():
     apps.add_argument('apps_action', choices=('on', 'off'))
     apps.add_argument('project', nargs='?', default='.')
     apps.add_argument('--profile')
+    apps.add_argument('--alias', help='on: use this SSH alias for the project from now on, such as jail-api')
+    apps.add_argument('--moved-from', metavar='FOLDER', help='on: the project moved here from FOLDER; take its alias')
+    apps.add_argument('--forget', action='store_true', help="off: also release the project's SSH alias")
     apps.add_argument('--connection')
     rc = sub.add_parser('remote', help='turn Remote Control on or off for the project')
     rc.add_argument('remote_action', choices=('on', 'off'))
@@ -1185,8 +1414,8 @@ def main():
     conn = sub.add_parser('connect', help="the desktop apps' SSH ProxyCommand (their entries call it)")
     conn.add_argument('--project', required=True)
     conn.add_argument('--state-dir', help=argparse.SUPPRESS)
-    # Usage lists the four tool verbs in place of the internal run.
-    sub.metavar = '{' + ','.join(['claude', 'codex', 'shell', 'exec', *(c for c in sub.choices if c != 'run')]) + '}'
+    # Usage lists the tool verbs in place of the internal run.
+    sub.metavar = '{' + ','.join([*TOOLS, *(c for c in sub.choices if c != 'run')]) + '}'
     words = sys.argv[1:]
     if words and not words[0].startswith('-') and (words[0] == 'run' or words[0] not in {*sub.choices, *TOOLS}):
         p.error(f"unknown command '{words[0]}'; jail --help lists them")  # run is internal: the tools' shorthand
@@ -1195,6 +1424,8 @@ def main():
     split = words.index('--') if '--' in words else len(words)
     args = p.parse_args(words[:split])
     arguments = words[split + 1 :] if split < len(words) else []
+    if args.action == 'net' and args.net_action == 'allow' and bool(args.target) == args.blocked:
+        p.error('jail net allow takes either a preset or host, or --blocked')
     if getattr(args, 'connection', None):
         os.environ['JAIL_PODMAN_CONNECTION'] = args.connection
     hosttools.start(getattr(args, 'project', None))
@@ -1202,8 +1433,13 @@ def main():
     if not installed(ROOT) and args.action not in ('setup',) and not getattr(args, 'dry_run', False):
         print(f'jail: running from the checkout at {ROOT}; run jail setup to install a protected copy', file=sys.stderr)
     if args.action == 'build':
-        engine()
-        return build_image(args.image or IMAGES['env'])
+        if args.image:
+            refuse_other_target(args.image, args.target)
+        with engine_operation():
+            engine()
+            if args.target != 'env':
+                return build_variant(args.target, args.image)
+            return build_image(args.image or IMAGES['env'])
     if args.action == 'setup':
         return setup(args)
     if args.action == 'rollback':
@@ -1216,8 +1452,12 @@ def main():
         return doctor.run(args)
     if args.action == 'net':
         return cli.net(args, policy_command)
-    if args.action in ('status', 'profile', 'apps', 'remote', 'connect'):
+    if args.action in ('status', 'profile', 'image', 'apps', 'remote', 'connect'):
         return getattr(cli, args.action)(args)
+    if args.action == 'worktree':
+        import worktrees
+
+        return worktrees.command(args)
     if args.action == 'github':
         return github_command(args)
     if args.action == 'link':
@@ -1237,7 +1477,10 @@ def main():
     # everything else uses the project's shared container (containers/jail_env.py).
     temp = args.temp or args.fresh_home or bool(args.volume)
     shaped = (
-        args.network != 'relay'
+        args.network not in (None, 'relay')
+        # A shared container runs in its profile's mode, so a narrower one asked for here is a run of its own. ensure()
+        # checks the mode again under the project lock.
+        or (args.network and config.network_mode(args.profile or cli.project_profile(plain(args.project))) != 'relay')
         or args.input
         or args.settings_dir
         or args.provider_env
@@ -1249,6 +1492,17 @@ def main():
     # A --temp container always opens the tool, so -i is implied there; --apps needs the shared one.
     if args.apps and (shaped or temp or args.dry_run):
         raise ValueError('--apps uses the shared project container; drop --temp, --dry-run and the one-off options')
+    harness = HARNESSES.get(args.tool)
+    if args.apps and harness and harness.no_apps:
+        raise ValueError(f'--apps: {harness.no_apps}')
+    stdio = None
+    if args.acp:
+        if not harness or not harness.acp:
+            raise ValueError(f'--acp: {harness.no_acp if harness else "it runs a harness, such as jail grok --acp"}')
+        if args.interactive or args.apps or args.remote or args.login or args.dry_run or arguments:
+            raise ValueError('--acp runs the harness as an ACP agent only; drop the other options and arguments')
+        stdio = acp.claim_stdio()  # before anything below prints or starts a program
+        arguments = harness.acp
     if args.remote and (shaped or temp or args.dry_run):
         raise ValueError(
             '--remote uses the shared project container (a --temp container would leave it running in the background)'
@@ -1258,7 +1512,7 @@ def main():
     if args.login:
         if args.tool != 'codex' or shaped or temp or args.dry_run:
             raise ValueError('--login is for jail codex, in the shared project container')
-        return cli.login(args.project, args.profile, args.restart)
+        return cli.login(args.project, args.profile, args.restart, args.network)
     if not (shaped or temp or args.dry_run):
         if args.tool == 'exec' and not arguments:
             raise ValueError('jail exec needs a command, for example: jail exec -- git status')
@@ -1276,9 +1530,17 @@ def main():
             profile=args.profile,
             restart=args.restart,
             project_identity=project_identity,
+            acp_stdio=stdio,
+            network=args.network,
         )
+    with engine_operation():
+        return temporary(args, stdio, arguments)
+
+
+def temporary(args, stdio, arguments):
     import jail_env
 
+    bridge = None
     # Its own names (the project's, then temp and a random ID), so it never collides with or stops the shared
     # container; cleanup removes only these.
     project, project_identity = checked_workspace(args.project)
@@ -1300,6 +1562,16 @@ def main():
     settings = config.profile_settings(profile)
     provider_env = args.provider_env or settings['provider_env']
     ca_file = args.ca_file or settings['ca_file']
+    own_mode = settings['network_mode'] or 'relay'
+    network = network_mode(args.network or own_mode)
+    strict = bool(settings['network_strict'])
+    if strict:
+        import github_broker
+        import sealed
+
+        sealed.refuse_broker(profile, strict, github_broker.binding_for(project))
+    if strict and WIDER.index(network) > WIDER.index(own_mode):
+        raise ValueError(f'profile {profile} sets network_strict, so --network {network} is refused')
     # The installed runtime's own shared image (by ID, from its snapshot), unless --image names another.
     image = args.image or image_for('env', ROOT)
     doc = plan(
@@ -1312,10 +1584,15 @@ def main():
         provider_env,
         ca_file,
         arguments,
-        args.network,
+        network,
         session,
         source_state=source_state,
     )
+    if strict:
+        files = sealed.files(write=not args.dry_run)
+        doc['services']['agent']['managed_files'] = {target: str(path) for target, path in files.items()}
+        if args.image:
+            print('jail: ' + sealed.note(profile), file=sys.stderr)
     home = doc['volumes']['home']
     if args.fresh_home:
         home['name'] = session + '-home'
@@ -1335,7 +1612,8 @@ def main():
         if v['type'] == 'bind'
     ]
     source_state = mount_source_state(sources) | source_state
-    network = network_mode(args.network)
+    if network == 'none' and args.tool in ('claude', 'codex'):
+        print('jail: this container has no network, so no model can be reached', file=sys.stderr)
     if network == 'unrestricted':
         print(
             'jail: unrestricted network: this container can reach any destination directly, bypassing the relay allowlist',
@@ -1354,11 +1632,17 @@ def main():
     # let go with the gate once the container runs, so a deny during the session isn't blocked, and taken again
     # for teardown.
     publishing = contextlib.ExitStack()  # close() lets go; closing again does nothing
-    if network == 'relay':
+    if network in ('relay', 'open'):
         publishing.enter_context(jail_env.project_lock(project))
     # Keep the gate until the container runs or the launch ends, so neither run can swap a mount source.
     try:
         gate = launch_gate(sources, backend())
+        if strict:  # a binding saved since the check above
+            try:
+                sealed.refuse_broker(profile, strict, github_broker.binding_for(project))
+            except BaseException:
+                gate.close()
+                raise
     except BaseException:
         publishing.close()
         raise
@@ -1379,9 +1663,10 @@ def main():
         if args.volume:
             if not backend().volume_exists(args.volume):
                 raise ValueError(f'no volume named {args.volume}; list them with: podman volume ls --filter name=jail-')
-        if network == 'relay':
+        if network in ('relay', 'open'):
+            jail_env.require_current_controller()
             relay_attempted = True
-            proxy, client = start_relay(session, project, profile)
+            proxy, client = start_relay(session, project, profile, network, strict)
             doc['services']['agent']['extra_hosts'] = ['agent-proxy:' + proxy]
             doc['services']['agent']['networks']['jail']['ipv4_address'] = client
         for kind, value in doc['volumes'].items():
@@ -1399,7 +1684,11 @@ def main():
         prefix = backend().command_prefix()
         command = [*prefix, *run_args(doc, session, inside)]
         recheck_mount_sources(sources, previous=source_state)
-        child = subprocess.Popen(command)
+        if stdio is None:
+            child = subprocess.Popen(command)
+        else:
+            bridge = acp.Bridge(project, doc['services']['agent']['working_dir'], stdio)
+            child = bridge.start(command)
         while True:
             if not gate.closed:
                 try:
@@ -1420,6 +1709,8 @@ def main():
                         child.kill()
                         code = child.wait(timeout=2)
                     break
+        if bridge:
+            bridge.finish()
     finally:
         for s, handler in handlers.items():
             signal.signal(s, handler)

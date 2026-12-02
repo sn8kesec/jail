@@ -240,6 +240,16 @@ def discard_stage(stage):
         shutil.rmtree(stage, ignore_errors=True)
 
 
+def remove_leftover_stages():
+    """Remove what killed installs left. Only under install_lock, with this install's own stage promoted or gone."""
+    stages = [p for p in controller_dir().glob('.stage-*') if not p.is_symlink() and p.is_dir()]
+    for stage in stages:
+        with contextlib.suppress(OSError):  # named below, and the others still go
+            discard_stage(stage)
+    if left := [str(stage) for stage in stages if os.path.lexists(stage)]:
+        raise ValueError(f'could not remove {", ".join(left)}')
+
+
 def current_name():
     current = controller_dir() / 'current'
     return current.resolve().name if current.is_symlink() else None
@@ -331,6 +341,21 @@ def install_lock():
 # always change together.
 
 IMAGES = {'env': 'localhost/jail:env'}
+VARIANTS = ('env', 'lean', 'dev')  # the official images, as containers/build-images.json lists them
+
+
+def official_target(image):
+    """The variant a name is reserved for, or None. Podman reads a name with no registry as localhost/ when it tags."""
+    repo, _, tag = image.partition('@')[0].removeprefix('localhost/').partition(':')
+    if repo != 'jail':
+        return None
+    return 'env' if tag.startswith('env') else tag if tag in VARIANTS else None
+
+
+def refuse_other_target(image, target):
+    owner = official_target(image)
+    if owner not in (None, target):
+        raise ValueError(f'{image} names the official {owner} image; choose another name for a {target} build')
 
 
 def install_id():

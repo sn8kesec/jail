@@ -25,7 +25,20 @@ Because the login lives in `~/.local/share/jail/homes/<profile>`, every shared p
 
 Both Claude Code and Codex ship with the [Git workflow kit](https://github.com/sn8kesec/jail/blob/main/git-workflow/README.md), which instructs agents to work on branches and open pull requests instead of pushing to `main` or merging. Claude Code's command-prefix deny rules are workflow guidance only; enforce review with GitHub branch protection or rulesets. See [Security model](Security.md).
 
+Jail applies the kit to both tools whenever it sets up a profile's session, `jail shell` included, and again only when the kit's version changes. To keep it out of a new profile, create the profile first (`jail profile new PROFILE`; the `default` profile needs no step), then write its markers on your computer before the profile's first start. A project bound to the GitHub App broker has a home of its own, which these lines do not cover.
+
+```sh
+home=~/.local/share/jail/homes/PROFILE
+(umask 077 && mkdir -p "$home/.claude" "$home/.codex")
+echo off > "$home/.claude/.jail-git-workflow"
+echo off > "$home/.codex/.jail-git-workflow"
+```
+
+In a profile that has started before, write the same two markers in `jail shell` (as `~/.claude/.jail-git-workflow` and `~/.codex/.jail-git-workflow`). The markers stop later updates only, so also remove what the kit wrote: the section from `<!-- git-workflow:start` to `<!-- git-workflow:end -->`, both marker lines included, in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`, and its entries under `permissions.deny` in `~/.claude/settings.json` (`Bash(gh pr merge:*)`, and `Bash(git push origin main:*)` with the same rule for `master`, `HEAD:main` and `HEAD:master`, each also with `-u ` or `--set-upstream ` before `origin`), if you do not want them.
+
 ## Scoped access with the GitHub App broker
+
+A profile with `network_strict` refuses to start a project bound to the broker, because the broker reaches GitHub outside the relay.
 
 If you want a shared project container to open pull requests only on specific repositories with limited permissions, bind it to a GitHub App. A host-managed broker sidecar holds the App private key and requests short-lived installation tokens (valid for at most one hour) scoped strictly to that project's binding.
 

@@ -3,7 +3,7 @@
 # full install are checked on Ubuntu by integration.yml; macOS gets a dry run on a real Mac runner. Like
 # ci.yml it runs untrusted PR code, so it gets no secrets, a read-only token and pinned actions.
 #
-# The Linux matrix runs on ready pull requests and by manual dispatch. The macOS dry run runs when install.sh
+# The Linux checks run on ready pull requests and by manual dispatch. The macOS dry run runs when install.sh
 # changes on main or by manual dispatch.
 name: bootstrap
 
@@ -12,6 +12,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "install.sh"
+      - "bin/jail"          # the checks start jail --help with each system's Python
+      - "containers/*.py"
       - ".github/workflows/bootstrap.yml"
   push:
     branches: [main]
@@ -29,21 +31,17 @@ jobs:
   linux:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        image: ["docker.io/library/ubuntu:24.04", "docker.io/library/debian:12", "registry.fedoraproject.org/fedora:41"]
-        user: [root, tester]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: install.sh --prereqs-only on a fresh ${{ matrix.image }}, as ${{ matrix.user }}
+      - name: install.sh --prereqs-only on Ubuntu 24.04, Debian 12, and Fedora 41 (root and tester)
+        shell: bash
         run: |
-          set -o pipefail
+          set -uo pipefail
           # Start the installer as if it were downloaded. Clone from a copy of the workflow checkout so the
           # test uses the revision under test without a separate GitHub fetch.
           cat > "$RUNNER_TEMP/check.sh" <<'CHECK'
@@ -55,40 +53,106 @@ jobs:
           [ -n "$ok" ] || { echo "::error::no Python 3.12+"; exit 1; }
           echo "python: $ok ($("$ok" --version))"
           test -x "$HOME/jail/bin/jail" || { echo "::error::Jail was not cloned"; exit 1; }
+          "$HOME/jail/bin/jail" --help >/dev/null || { echo "::error::jail does not start"; exit 1; }
           me="$(id -un)"; grep "^$me:" /etc/subuid && grep "^$me:" /etc/subgid
           echo "prerequisites and clone: ok"
           CHECK
-          podman run --rm -e RUN_AS=${{ matrix.user }} -v "$PWD/install.sh:/download/install.sh:ro" -v "$PWD:/src:ro" \
-            -v "$RUNNER_TEMP/check.sh:/check.sh:ro" "${{ matrix.image }}" sh -c '
-            set -eu
-            if [ "$RUN_AS" = root ]; then
-              cp -a /src /tmp/jail-src
-              sh /download/install.sh --yes --prereqs-only --repo /tmp/jail-src
-              sh /check.sh
-            else  # an ordinary user with sudo, as on a real machine
-              useradd -m tester
-              if command -v apt-get >/dev/null; then apt-get update -qq && apt-get install -y -qq sudo >/dev/null
-              else
-                dnf install -y -q sudo
-                # In this container sudo fails its PAM account check on Fedora ("cannot retrieve authentication
-                # info") for every user, though each has a readable shadow entry and pam_unix is the only account
-                # module; a real Fedora system passes it. Skipped for this container only.
-                echo "Defaults !pam_acct_mgmt" > /etc/sudoers.d/jail-ci
-              fi
-              echo "tester ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/tester
-              cp -a /src /home/tester/jail-src && chown -R tester /home/tester/jail-src
-              # sudo (installed above), not su, which not every base image has
-              sudo -u tester -H sh -c "cd && sh /download/install.sh --yes --prereqs-only --repo /home/tester/jail-src && sh /check.sh"
+
+          images=(
+            "docker.io/library/ubuntu:24.04"
+            "docker.io/library/debian:12"
+            "registry.fedoraproject.org/fedora:41"
+          )
+          declare -A pull_ok
+          failed=0
+          for img in "${images[@]}"; do
+            if podman pull --quiet "$img"; then
+              pull_ok["$img"]=1
+            else
+              echo "::error::podman pull failed for $img"
+              pull_ok["$img"]=0
+              failed=1
             fi
-          ' 2>&1 | tee "$RUNNER_TEMP/bootstrap.log"
-      - name: The tail of the output as an annotation, readable through the API without log access
+          done
+
+          run_cell() {
+            local slug="$1" image="$2" user="$3"
+            local log="$RUNNER_TEMP/bootstrap-${slug}.log"
+            podman run --rm --name "bootstrap-${slug}" -e RUN_AS="$user" \
+              -v "$PWD/install.sh:/download/install.sh:ro" \
+              -v "$PWD:/src:ro" \
+              -v "$RUNNER_TEMP/check.sh:/check.sh:ro" \
+              "$image" sh -c '
+              set -eu
+              if [ "$RUN_AS" = root ]; then
+                cp -a /src /tmp/jail-src
+                sh /download/install.sh --yes --prereqs-only --repo /tmp/jail-src
+                sh /check.sh
+              else  # an ordinary user with sudo, as on a real machine
+                useradd -m tester
+                if command -v apt-get >/dev/null; then apt-get update -qq && apt-get install -y -qq sudo >/dev/null
+                else
+                  dnf install -y -q sudo
+                  # In this container sudo fails its PAM account check on Fedora ("cannot retrieve authentication
+                  # info") for every user, though each has a readable shadow entry and pam_unix is the only account
+                  # module; a real Fedora system passes it. Skipped for this container only.
+                  echo "Defaults !pam_acct_mgmt" > /etc/sudoers.d/jail-ci
+                fi
+                echo "tester ALL=(ALL) NOPASSWD:ALL" > /etc/sudoers.d/tester
+                cp -a /src /home/tester/jail-src && chown -R tester /home/tester/jail-src
+                # sudo (installed above), not su, which not every base image has
+                sudo -u tester -H sh -c "cd && sh /download/install.sh --yes --prereqs-only --repo /home/tester/jail-src && sh /check.sh"
+              fi
+            ' >"$log" 2>&1
+          }
+
+          batches=(
+            "ubuntu-root|docker.io/library/ubuntu:24.04|root debian-root|docker.io/library/debian:12|root fedora-root|registry.fedoraproject.org/fedora:41|root"
+            "ubuntu-tester|docker.io/library/ubuntu:24.04|tester debian-tester|docker.io/library/debian:12|tester fedora-tester|registry.fedoraproject.org/fedora:41|tester"
+          )
+          for batch in "${batches[@]}"; do
+            read -r -a cells <<< "$batch"
+            pids=()
+            active=()
+            for cell in "${cells[@]}"; do
+              IFS='|' read -r slug image user <<< "$cell"
+              if [ "${pull_ok[$image]}" -ne 1 ]; then
+                continue
+              fi
+              run_cell "$slug" "$image" "$user" &
+              pids+=("$!")
+              active+=("$cell")
+            done
+
+            for i in "${!active[@]}"; do
+              IFS='|' read -r slug image user <<< "${active[$i]}"
+              rc=0
+              wait "${pids[$i]}" || rc=$?
+              printf '%s\n' "$rc" > "$RUNNER_TEMP/bootstrap-${slug}.rc"
+              echo "::group::$image ($user) [exit $rc]"
+              cat "$RUNNER_TEMP/bootstrap-${slug}.log"
+              echo "::endgroup::"
+              if [ "$rc" -ne 0 ]; then
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
+      - name: The tail of each failed cell as an annotation, readable through the API without log access
         if: failure()
         run: |
-          [ -s "$RUNNER_TEMP/bootstrap.log" ] || exit 0
-          python3 - "$RUNNER_TEMP/bootstrap.log" <<'PY'
-          import sys
-          text = open(sys.argv[1], errors="replace").read()[-6000:]
-          print("::error title=bootstrap output (tail)::" + text.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
+          python3 - "$RUNNER_TEMP" <<'PY'
+          import glob, os, sys
+          temp = sys.argv[1]
+          for rc_file in sorted(glob.glob(os.path.join(temp, "bootstrap-*.rc"))):
+              if open(rc_file).read().strip() == "0":
+                  continue
+              slug = os.path.basename(rc_file).removeprefix("bootstrap-").removesuffix(".rc")
+              log = os.path.join(temp, f"bootstrap-{slug}.log")
+              if not os.path.exists(log):
+                  continue
+              text = open(log, errors="replace").read()[-6000:]
+              print(f"::error title=bootstrap {slug} output (tail)::" + text.replace("%", "%25").replace("\r", "").replace("\n", "%0A"))
           PY
   macos:
     if: github.event_name != 'pull_request'

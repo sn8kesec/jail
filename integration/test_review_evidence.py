@@ -78,17 +78,17 @@ def broker_profile(project):
             config.write_bytes(before)
 
 
-def test_no_container_engine_socket_reaches_the_agent(started):
+def test_no_container_engine_socket_reaches_the_agent(ro_started):
     """Invariant 2: the host's engine socket exists (the control), and nothing mounts it, or any other engine
     socket, into the agent container."""
-    project, n = started
+    project, n = ro_started
     # The socket as the engine sees it (mount sources are in the engine's filesystem: the Podman machine's on a
-    # Mac), and as this machine reaches it, for the control.
-    engine = run('podman', 'info', '--format', '{{.Host.RemoteSocket.Path}}', check=True).stdout.strip()
+    # Mac, so there the selected engine says whether it exists).
+    info = run('podman', 'info', '--format', '{{.Host.RemoteSocket.Path}} {{.Host.RemoteSocket.Exists}}', check=True)
+    engine, exists = info.stdout.strip().rsplit(' ', 1)
     engine = engine.removeprefix('unix://')
-    local = (run('podman', 'machine', 'inspect', '--format', '{{.ConnectionInfo.PodmanSocket.Path}}', check=True)
-             .stdout.strip() if sys.platform == 'darwin' else engine)
-    assert engine and local and Path(local).exists(), f'control: no engine socket at {local!r}'
+    found = exists == 'true' if sys.platform == 'darwin' else Path(engine).exists()
+    assert found, f'control: no engine socket at {engine!r}'
     exposing = [m for m in inspect(n['agent'])['Mounts']
                 if m.get('Source') and (engine == m['Source'] or engine.startswith(m['Source'].rstrip('/') + '/'))]
     assert exposing == [], f'these mounts expose the engine socket {engine}: {exposing}'
@@ -100,11 +100,11 @@ def test_no_container_engine_socket_reaches_the_agent(started):
     assert found['present'] == [], found
 
 
-def test_the_kernels_sensitive_interfaces_are_masked_and_read_only(started):
+def test_the_kernels_sensitive_interfaces_are_masked_and_read_only(ro_started):
     """/proc/kcore is masked by the null device, /sys/firmware by an empty tmpfs, /proc/sys is mounted read-only,
     and in practice kernel memory, firmware tables and sysctls can't be read or changed. The mount checks matter:
     an unmasked /proc/kcore already refuses a user without CAP_SYS_RAWIO, so behavior alone wouldn't show it."""
-    project, _ = started
+    project, _ = ro_started
     found = in_jail_py(project, (
         'import json, os\n'
         'mounts = {}\n'
@@ -131,11 +131,11 @@ def test_the_kernels_sensitive_interfaces_are_masked_and_read_only(started):
                                   'firmware_refused', 'sysctl_refused')), found
 
 
-def test_bpf_and_perf_events_are_refused(started):
+def test_bpf_and_perf_events_are_refused(ro_started):
     """bpf and perf_event_open fail with EPERM in the container. The seccomp profile allows them only with
     capabilities the container doesn't have; EPERM alone doesn't show which layer refused, only that they're
     refused."""
-    project, _ = started
+    project, _ = ro_started
     found = in_jail_py(project, (
         'import ctypes, errno, json, platform\n'
         'numbers = {"x86_64": (321, 298), "aarch64": (280, 241)}[platform.machine()]\n'
@@ -148,11 +148,11 @@ def test_bpf_and_perf_events_are_refused(started):
     assert found['bpf'] == [-1, 'EPERM'] and found['perf_event_open'] == [-1, 'EPERM'], found
 
 
-def test_codex_never_runs_a_command_with_full_access(started):
+def test_codex_never_runs_a_command_with_full_access(ro_started):
     """Invariant 5: /etc/codex/requirements.toml allows only read-only and workspace-write. Asked for
     danger-full-access, Codex doesn't refuse; it keeps its sandbox: the command can't write outside the
     workspace or open a socket. The same probe outside Codex can do both (the control)."""
-    project, _ = started
+    project, _ = ro_started
     probe = ('import json, pathlib, socket\nr = {"ran": True}\n'
              'try:\n    p = pathlib.Path.home() / ".jail-full-access-probe"; p.write_text("x"); p.unlink()\n'
              '    r["home_write"] = True\nexcept OSError:\n    r["home_write"] = False\n'
@@ -164,10 +164,10 @@ def test_codex_never_runs_a_command_with_full_access(started):
     assert asked == {'ran': True, 'home_write': False, 'socket': False}, asked
 
 
-def test_one_projects_agent_cannot_reach_anothers_container(started, other):
+def test_one_projects_agent_cannot_reach_anothers_container(ro_started, other):
     """Each project's agent is on its own internal network: it can't reach another project's container, directly
     or through its relay, while that container is reachable from inside itself (the control)."""
-    project, _ = started
+    project, _ = ro_started
     target = inspect(names(other)['agent'])['NetworkSettings']['Networks'][names(other)['network']]['IPAddress']
     assert in_jail(other, 'connect', target, '2222')['connected'], 'control: the other container is not listening'
     assert not in_jail(project, 'connect', target, '2222')['connected'], f'reached {target} directly'
@@ -209,13 +209,35 @@ def bind(binding):
     binding.chmod(0o600)
 
 
+def test_a_broker_left_running_is_removed_when_its_profile_loses_its_network(broker_profile):
+    """Bound, a project is refused. Unbound, its broker and relay still run until the start that replaces the container."""
+    project, _, binding = broker_profile
+    n = names(project)
+    bind(binding)
+    start(project)
+    sidecars = (n['relay'], n['agent'] + '-github')
+    addresses = [(net['IPAddress'], port) for name, port in zip(sidecars, (3128, 8099))
+                 for net in inspect(name)['NetworkSettings']['Networks'].values()]
+    config = Path.home() / '.config/jail/config.toml'
+    config.write_text(config.read_text().replace('github_app =', 'network_mode = "none"\ngithub_app ='))
+    r = run('jail', 'claude', str(project), timeout=120)
+    assert r.returncode and 'GitHub App broker' in r.stderr, r.stderr
+    run('jail', 'github', 'off', '--project', str(project), check=True)
+    assert all(inspect(name)['State']['Running'] for name in sidecars), 'control: nothing was left to remove'
+    start(project)
+    assert [inspect(name) for name in sidecars] == [None, None]
+    results = in_jail(project, 'connect-many', *[f'{ip}:{port}' for ip, port in addresses])['results']
+    assert len(results) == len(addresses) and not any(r['connected'] for r in results), results
+
+
 def test_the_relay_and_broker_serve_only_their_own_agent(broker_profile):
     """The sidecars sat on Podman's shared default network too, where any other container
     (another project's --temp --network unrestricted run, or anything else) reached the relay and the broker,
     and could ask it for the project's tokens. Now no sidecar is on that network, and the
-    relay and the broker answer only the agent. Podman routes between its networks, so a plain container on
-    the default network can still connect to their addresses (shown first: the address check is what's
-    tested), but it gets no answer at any of them, while the agent gets answers from both (the control)."""
+    relay and the broker answer only the agent. A plain container on one of their own networks can connect to
+    their addresses there (shown first: the address check is what's tested), but it gets no answer, while the
+    agent gets answers from both (the control). One on the default network gets no answer at any address either,
+    whether or not Podman routes between networks (netavark 2 doesn't)."""
     project, _, binding = broker_profile
     bind(binding)
     start(project)
@@ -225,27 +247,40 @@ def test_the_relay_and_broker_serve_only_their_own_agent(broker_profile):
     for name in (n['relay'], n['agent'] + '-github', n['bridge']):
         on = set(inspect(name)['NetworkSettings']['Networks'])
         assert not on & {'podman', 'bridge'}, f'{name} is on the default network: {on}'
-    reached = []
-    for sidecar, alias, port, line in (relay, broker):
-        control = in_jail(project, 'ask', alias, port, line)
+    sidecars = (relay, broker)
+    control_args = [arg for _, alias, port, line in sidecars for arg in (alias, port, line)]
+    controls = in_jail(project, 'ask-many', *control_args)['results']
+    assert len(controls) == len(sidecars)
+    for (sidecar, _, _, _), control in zip(sidecars, controls):
         assert control['answer'].startswith('HTTP/1.'), f'control: the agent got no answer from {sidecar}: {control}'
-        connected = []
+
+    probes = []
+    for sidecar, _, port, line in sidecars:
         for network, address in inspect(sidecar)['NetworkSettings']['Networks'].items():
-            if in_plain_container('connect', address['IPAddress'], port)['connected']:
-                connected.append(network)
-            answer = in_plain_container('ask', address['IPAddress'], port, line)
+            probes.append((sidecar, network, address['IPAddress'], port, line))
+    reached = []
+    for network in ('bridge', *sorted({network for _, network, _, _, _ in probes})):
+        # From the default network every address is tried; from a sidecar network, the addresses on it.
+        targets = [p for p in probes if network in ('bridge', p[1])]
+        connects = in_plain_container('connect-many', *(f'{ip}:{port}' for _, _, ip, port, _ in targets),
+                                      network=network)['results']
+        answers = in_plain_container('ask-many', *(arg for _, _, ip, port, line in targets for arg in (ip, port, line)),
+                                     network=network)['results']
+        assert len(connects) == len(targets) and len(answers) == len(targets)
+        for (sidecar, on, ip, port, _), conn, answer in zip(targets, connects, answers):
+            if network != 'bridge':
+                assert conn['connected'], f'control: {sidecar} was not reachable on {on}: {conn["error"]}'
             if answer['answer']:
-                reached.append(f'{sidecar} on {network} at {address["IPAddress"]}:{port}: {answer["answer"]!r}')
-        assert connected, f'control: no address of {sidecar} was reachable, so its address check went untested'
-    assert reached == [], f'answered a container on the default network: {reached}'
+                reached.append(f'{sidecar} on {on} at {ip}:{port} from {network}: {answer["answer"]!r}')
+    assert reached == [], f'answered a container other than the agent: {reached}'
 
 
-def test_nothing_mounts_a_folder_a_running_agent_could_swap(started):
+def test_nothing_mounts_a_folder_a_running_agent_could_swap(ro_started):
     """Podman resolves a mount's path again after Jail's checks, so a running agent that can
     write a parent could swap it for a symlink in between. A project or input inside a running project's writable
     mount is refused, for the shared container and --temp alike, and so is a writable folder around one, which
     could move it; the running project itself still opens."""
-    project, n = started
+    project, n = ro_started
     inner, outside = project / 'inner', project.parent / (project.name + '-outside')
     inner.mkdir()
     outside.mkdir()
@@ -264,15 +299,16 @@ def test_nothing_mounts_a_folder_a_running_agent_could_swap(started):
         assert r.returncode == 0, r.stderr[-1500:]  # the control: the running project's own folder still mounts
     finally:
         run('jail', 'stop', str(inner))
+        shutil.rmtree(inner, ignore_errors=True)
         shutil.rmtree(outside, ignore_errors=True)
 
 
 def test_project_code_cant_make_the_sandbox_check_pass(project):
-    """The sandbox check runs its probe from /workspace, so modules planted there must not be
+    """The sandbox check runs its probe from the project directory, so modules planted there must not be
     imported in place of the standard library's (which could end the probe with success before it tests
     anything). A planted pathlib.py notes any import; after a --temp start, which runs the check, it has none."""
     noted = project / '.planted-imported'
-    (project / 'pathlib.py').write_text(f'open({str(Path("/workspace") / noted.name)!r}, "a").write("x")\nraise SystemExit(0)\n')
+    (project / 'pathlib.py').write_text(f'open({noted.name!r}, "a").write("x")\nraise SystemExit(0)\n')
     try:
         r = run('jail', 'exec', str(project), '--temp', '--', 'true', timeout=600)
         assert r.returncode == 0, r.stderr[-1500:]

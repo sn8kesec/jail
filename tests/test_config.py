@@ -59,8 +59,20 @@ def test_a_full_file_parses(jail):
     write(SAMPLE)
     data = jail.config.load()
     assert data['resources'] == {'reserve_gib': 2, 'min_vm_cpus': 6} and data['default'] == 'personal'
-    assert data['profiles']['work'] == {'privacy': 'strict', 'workspace': PIN, 'network': None, 'github_app': None, 'provider_env': None, 'ca_file': None}
-    assert data['projects'] == {str((Path.home() / 'work/api').resolve()): {'profile': 'work', 'allow_hosts': None}}
+    assert data['profiles']['work'] == {
+        'privacy': 'strict',
+        'workspace': PIN,
+        'network': None,
+        'network_mode': None,
+        'network_strict': None,
+        'allow_hosts': None,
+        'github_app': None,
+        'provider_env': None,
+        'ca_file': None,
+        'image': None,
+    }
+    assert data['projects'] == {str((Path.home() / 'work/api').resolve()): {'profile': 'work', 'allow_hosts': None,
+                                                                           'image': None}}
 
 
 @pytest.mark.parametrize('text, message', [
@@ -290,6 +302,7 @@ def test_remote_control_on_its_own_follows_the_mapping_when_turning_on(jail, mon
     state.mkdir()
     project = Path.home() / 'work/api'
     live = mounted_home(env, project, state, 'personal')
+    monkeypatch.setattr(env, 'inspect', lambda name: live)
     monkeypatch.setattr(env, 'running_containers', lambda *a, **k: [live])
     assert env.remote_control(project, state, action, ('claude',)) == 0
     assert ('set', expected) in seen and all(p == expected for kind, p in seen if kind == 'ensure')

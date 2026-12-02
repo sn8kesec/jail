@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 import hosttools
+import uuid
 
 
 WANTED_IDS = 65536  # image files can belong to any user up to nobody (65534)
@@ -136,30 +137,81 @@ write_sync "$conf" 0644 "$want_conf"
 
 
 _ENGINE_ROUTE = ContextVar('podman_engine_route', default=None)
+_ROUTE_LOOKED_UP = ContextVar('podman_route_looked_up', default=False)
 
 
 @contextmanager
 def engine_operation():
-    """Keep a discovered broker route for nested engine calls in one operation."""
+    """Keep one route for every engine call of one operation, nested ones included: the first call fixes the default
+    connection, so changing it meanwhile never splits the operation over two engines."""
     if _ENGINE_ROUTE.get() is not None:
         yield
         return
-    token = _ENGINE_ROUTE.set(())
+    token, looked_up = _ENGINE_ROUTE.set(()), _ROUTE_LOOKED_UP.set(False)
     try:
         yield
     finally:
         _ENGINE_ROUTE.reset(token)
+        _ROUTE_LOOKED_UP.reset(looked_up)
 
 
 def command_prefix():
     """Executable and connection flags for the active Podman route."""
-    return [hosttools.find('podman'), *(_ENGINE_ROUTE.get() or connection_args())]
+    return [hosttools.find('podman'), *(fixed_route(docker) or connection_args())]
+
+
+def fixed_route(run):
+    """The operation's route, fixed now if it isn't yet; None outside an operation. A lookup that fails is the failure
+    of the call that needed it, and the next call looks again: no call goes out on a route that may still change."""
+    if _ENGINE_ROUTE.get() == () and not _ROUTE_LOOKED_UP.get():
+        _ROUTE_LOOKED_UP.set(True)  # first: the lookup makes calls too
+        try:
+            _ENGINE_ROUTE.set(default_route(run))
+        except BaseException:
+            _ROUTE_LOOKED_UP.set(False)
+            raise
+    return _ENGINE_ROUTE.get()
+
+
+# A connection that nobody can have made, so Podman refuses it.
+NO_DEFAULT = f'jail-found-no-default-connection-{uuid.uuid4().hex}'
+
+
+def default_route(run):
+    """Flags for the engine Podman would use by default now; () when the environment names one, which can't change
+    during a command."""
+    if any(map(os.environ.get, ('JAIL_PODMAN_CONNECTION', 'CONTAINER_HOST', 'CONTAINER_CONNECTION'))):
+        return ()
+
+    def ask(*args):
+        return json.loads(run(*args, '--format', 'json', timeout=30).stdout)
+
+    try:
+        name = next((r['Name'] for r in ask('system', 'connection', 'list') if r.get('Default') is True), None)
+        # On Linux a default connection counts only when containers.conf sets remote mode. That is the client's own
+        # setting, the same whichever engine answers here.
+        if platform.system() == 'Linux' and not ask('info')['host'].get('serviceIsRemote'):
+            return ('--remote=false',)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"Could not read Podman's default connection: {exc}") from exc
+    if name:
+        return ('--connection', name)
+    if platform.system() == 'Linux':
+        raise ValueError(
+            'Podman runs in remote mode without a default connection; add one with podman system connection add, or '
+            'set CONTAINER_HOST'
+        )
+    # On macOS there is no machine yet, or none selected: every call fails, whatever is created meanwhile.
+    return ('--connection', NO_DEFAULT)
 
 
 def docker(*args, capture=True, check=True, timeout=120):
     # Compatibility function for the extracted optional SSH helper; always Podman.
     words = list(map(str, args))
-    prefix = command_prefix()
+    if words[:1] == ['machine'] or words[:2] == ['system', 'connection']:  # about the routes, not on one
+        prefix = [hosttools.find('podman'), *connection_args()]
+    else:
+        prefix = command_prefix()
     if words and words[0] in ('run', 'create'):
         if not any(w.startswith('--userns') for w in words):
             words.insert(1, '--userns=keep-id')
@@ -180,7 +232,7 @@ def connection_args():
 def broker_engine(run):
     """Identify the engine and storage behind the effective Podman connection."""
     try:
-        pinned = _ENGINE_ROUTE.get()
+        pinned = fixed_route(run)
         explicit = os.environ.get('JAIL_PODMAN_CONNECTION')
         name = (
             (pinned[1] if len(pinned) == 2 else None) if pinned else explicit or os.environ.get('CONTAINER_CONNECTION')
@@ -293,7 +345,13 @@ def _local_machines(run, *, require_default=False):
         return None
     if not isinstance(connections, list) or not all(isinstance(conn, dict) for conn in connections):
         return None
-    defaults = [conn for conn in connections if conn.get('Default') is True]
+    route = _ENGINE_ROUTE.get()
+    if route and route[0] == '--connection':
+        # The machine this operation is on, whatever the default is now. Only a first install has none.
+        defaults = [conn for conn in connections if conn.get('Name') == route[1]]
+        require_default = require_default or route[1] != NO_DEFAULT
+    else:
+        defaults = [conn for conn in connections if conn.get('Default') is True]
     if defaults:
         if len(defaults) != 1 or defaults[0].get('IsMachine') is not True:
             return None

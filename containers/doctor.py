@@ -202,21 +202,31 @@ def running(name):
 
 
 def relays():
-    """Every running Jail container has its relay running, with a policy the relay can read."""
+    """Every running Jail container has its relay running, with a policy the relay can read. One started with
+    network_mode = "none" has neither a relay nor a broker."""
     import jail_env
     import policy
     from paths import data_dir
 
-    expected = []  # (container, relay, its policy folder)
+    expected, offline = [], 0  # (container, relay, its policy folder)
     root = jail_env.DEFAULT_STATE
     for tag in sorted(root.glob('*')) if root.is_dir() else []:
         if tag.is_dir() and not tag.is_symlink() and running(f'jail-env-{tag.name}'):
+            if jail_env.container_mode(jail_env.inspect(f'jail-env-{tag.name}')) == 'none':
+                for sidecar in ('relay', 'github'):
+                    if running(f'jail-env-{tag.name}-{sidecar}'):
+                        return FAIL, (
+                            f'jail-env-{tag.name} was started without a relay or broker but jail-env-{tag.name}-{sidecar} is '
+                            'running; restart it (jail stop)'
+                        )
+                offline += 1
+                continue
             expected.append((f'jail-env-{tag.name}', f'jail-env-{tag.name}-relay', tag / 'relay'))
     sessions = data_dir() / 'sessions'
     for folder in sorted(sessions.glob('*')) if sessions.is_dir() else []:
         if running(folder.name):
             expected.append((folder.name, folder.name + '-relay', folder))
-    if not expected:
+    if not (expected or offline):
         return NA, 'no Jail container is running'
     for container, relay, folder in expected:
         if not running(relay):
@@ -225,13 +235,16 @@ def relays():
                 f'{container} is running but its relay {relay} is not, so it has no network; restart it (jail stop)',
             )
         policy.read_compiled(folder)  # raises, naming the file, when the relay has nothing it can read
-    return OK, f'{len(expected)} running, each with its relay and a readable policy'
+    parts = [f'{len(expected)} running, each with its relay and a readable policy'] if expected else []
+    parts += [f'{offline} running without a relay (network_mode = "none")'] if offline else []
+    return OK, '; '.join(parts)
 
 
 def desktop():
     """The desktop apps' Jail entries each have their SSH entry and a project folder that still exists, and
     ~/.ssh/config really includes those entries."""
     import jail_env
+    import ssh_alias
     from paths import ssh_includes
 
     settings = Path.home() / '.claude/settings.json'
@@ -239,7 +252,14 @@ def desktop():
     if settings.is_file() and not settings.is_symlink():
         data = json.loads(settings.read_text() or '{}')
         entries = [e for e in (data.get('sshConfigs') or []) if str(e.get('id', '')).startswith('jail-env-')]
+    problems, unknown = jail_env.alias_problems(jail_env.DEFAULT_STATE)
+    if problems:
+        return FAIL, '\n'.join(problems)
+    note = ''.join(f'\n{u}' for u in unknown)
     if not entries:
+        state = jail_env.DEFAULT_STATE
+        if published := [tag for tag in ssh_alias.load(state) if ssh_alias.published(state, tag)]:
+            return OK, f'{len(published)} project(s) connected over SSH, none listed in Claude Desktop{note}'
         return NA, 'no project is connected to the desktop apps'
     patterns = ssh_includes(Path.home() / '.ssh/config')
     for entry in entries:
@@ -263,7 +283,7 @@ def desktop():
                 f'{entry.get("name", entry["id"])} points at {project or "a project Jail has no record of"}, '
                 'which does not exist; run jail apps off there, or jail apps on in the project'
             )
-    return OK, f'{len(entries)} project(s) connected'
+    return OK, f'{len(entries)} project(s) connected{note}'
 
 
 def signins():

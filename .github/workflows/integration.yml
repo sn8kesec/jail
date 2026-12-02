@@ -86,7 +86,7 @@ jobs:
           (needs.decide.result != 'success' || needs.decide.outputs.run != 'false'))
       )
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -107,6 +107,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "tests/requirements.txt"
       - name: Check the AppArmor opt-in on the Ubuntu runner
         id: apparmor
         run: |
@@ -118,6 +120,13 @@ jobs:
           ./install.sh --yes --prereqs-only --lift-apparmor-userns
           test "$(sysctl -n "$key")" = 0
           test "$(cat "$config")" = "$(printf '%s\n%s' '# Managed by Jail bootstrap' "$key=0")"
+      # Each Jail version the tests install needs its own ID-mapped copy of the image, about 5 GB. The hosted runner
+      # has SDKs this job never uses; a missing one is fine.
+      - name: Free disk space
+        run: |
+          df -h / | tail -1
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          df -h / | tail -1
       - name: Rootless Podman and its API socket
         run: |
           podman version

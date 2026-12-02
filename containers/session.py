@@ -2,8 +2,11 @@
 
 import json
 import os
+import re
+import shutil
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 
 # The image's own CLIs and Python, by absolute path. The profile's home folders come first on PATH for the agent's
@@ -11,6 +14,61 @@ from pathlib import Path
 # checks Codex's sandbox with. Codex's launcher is a Node script (#!/usr/bin/env node), so
 # it's started through the image's Node, never a node found on that PATH; Claude Code's is a native binary.
 PINNED = {'claude': ['/usr/local/bin/claude'], 'codex': ['/usr/local/bin/node', '/usr/local/bin/codex']}
+
+
+class Harness(NamedTuple):
+    """What Jail's launch path needs to know about a harness; its own options and permission modes are its own."""
+
+    title: str
+    bundled: bool = False  # in Jail's image, started as PINNED says; otherwise an image adds it to IMAGE_PATH
+    no_apps: str = ''  # why --apps can't connect it; empty when it can
+    acp: tuple = ()  # its arguments to be an ACP agent on stdin and stdout
+    no_acp: str = ''  # why --acp can't run it
+    env: tuple = ()  # (name, value) pairs each launch gets
+    command: tuple = ()  # the program and what it always gets, when that isn't the harness's name alone
+
+
+HARNESSES = {
+    'claude': Harness('Claude Code', bundled=True, no_acp='Claude Code has no ACP mode that Jail runs'),
+    'codex': Harness('Codex', bundled=True, no_acp='Codex has no ACP mode that Jail runs'),
+    'grok': Harness(
+        'Grok Build',
+        no_apps='Grok Build has no desktop app that Jail can connect; use jail grok',
+        acp=('agent', 'stdio'),
+    ),
+    'toad': Harness(
+        'Toad',
+        no_apps='Toad is a terminal program with no desktop app to connect; use jail toad',
+        no_acp='Toad is an ACP client; --acp runs an agent for one, such as jail grok --acp',
+    ),
+    'opencode': Harness(
+        'OpenCode',
+        no_apps="OpenCode's desktop app may run code that its server in the container supplies; use jail opencode",
+        acp=('acp',),
+    ),
+    'antigravity': Harness(
+        'Antigravity CLI',
+        no_apps="Antigravity's Remote SSH is not qualified with Jail's SSH entry; use jail antigravity",
+        acp=('acp',),
+        command=('agy',),
+    ),
+    'cursor': Harness(
+        'Cursor CLI',
+        no_apps='Cursor sends AI requests from the host over Remote SSH, outside Jail; use jail cursor',
+        acp=('acp',),
+        command=('agent',),
+        env=(('NODE_USE_ENV_PROXY', '1'),),  # its Node uses the relay's proxy only with this
+    ),
+    'copilot': Harness(
+        'GitHub Copilot CLI',
+        no_apps="VS Code Remote SSH is not qualified with Jail's SSH entry; use jail copilot",
+        acp=('--acp', '--stdio'),
+        # Otherwise Copilot CLI runs a newer version of itself from the home in place of the image's.
+        command=('copilot', '--no-auto-update'),
+    ),
+}
+TOOLS = (*HARNESSES, 'shell', 'exec')
+TITLES = {**{name: h.title for name, h in HARNESSES.items()}, 'shell': 'A shell', 'exec': 'A command'}
 IMAGE_VENV = Path('/opt/venv')
 IMAGE_PATH = '/opt/venv/bin:/usr/local/bin:/usr/bin:/bin'
 
@@ -130,6 +188,7 @@ DEFAULTS = {
         'cli_auth_credentials_store = "file"\n'
         'sandbox_mode = "workspace-write"\n'
         'approval_policy = "on-request"\n'
+        'approvals_reviewer = "user"\n'
         'project_doc_max_bytes = 65536\n'
     ),
 }
@@ -176,6 +235,9 @@ PROVIDER_KEYS = frozenset(
         'AWS_BEARER_TOKEN_BEDROCK',
         'CLAUDE_CODE_USE_BEDROCK',
         'GH_TOKEN',
+        'XAI_API_KEY',
+        'GEMINI_API_KEY',
+        'CURSOR_API_KEY',
     }
 )
 
@@ -189,7 +251,14 @@ def provider_variables(text):
         k not in PROVIDER_KEYS or not isinstance(v, str) or '\0' in v for k, v in data.items()
     ):
         raise ValueError('Unsupported provider env key or value')
+    if left := [k for k, v in data.items() if placeholder(v)]:
+        raise ValueError(f'{", ".join(left)} still has a placeholder; put the real value there')
     return data
+
+
+def placeholder(value):
+    """<your key>, as jail profile new --provider prints it."""
+    return isinstance(value, str) and value.isprintable() and re.fullmatch('<[^<>]+>', value) is not None
 
 
 def provider_env():
@@ -240,8 +309,10 @@ def preflight(venv, cache=True):
     import uuid
 
     marker = '.agent-preflight-' + uuid.uuid4().hex
+    # Both launchers set --workdir to the writable project mount (host path or /workspace fallback).
+    workdir = os.getcwd()
     probe = """import pathlib,socket,errno
-p=pathlib.Path('/workspace/MARKER');p.write_text('synthetic');p.unlink()
+p=pathlib.Path('MARKER');p.write_text('synthetic');p.unlink()
 try:
  p=pathlib.Path('/home/agent/.outside-MARKER');p.write_text('bad');p.unlink();raise SystemExit('outside write allowed')
 except OSError as exc:
@@ -261,14 +332,14 @@ except PermissionError:pass
             '-c',
             'sandbox_workspace_write.network_access=false',
             '--',
-            # Run isolated because a plain -c in /workspace would import a pathlib.py the project
+            # Run isolated because a plain -c in the project would import a pathlib.py the project
             # holds before its own, which could end the probe with success before anything is tested.
             str(venv / 'bin/python'),
             '-I',
             '-c',
             probe,
         ],
-        cwd='/workspace',
+        cwd=workdir,
         env={**os.environ, 'PATH': IMAGE_PATH},  # nothing the check starts comes from the profile home
         capture_output=True,
         text=True,
@@ -282,14 +353,24 @@ except PermissionError:pass
         PREFLIGHT_OK.write_text('ok\n')
 
 
+def program(tool):
+    return (HARNESSES[tool].command or (tool,))[0]
+
+
+def missing(tool):
+    return (
+        f'jail: {program(tool)} ({TITLES[tool]}) is not in this image. Jail does not include it; '
+        'run an image that adds it, as the Desktop apps guide describes.'
+    )
+
+
 def banner(tool):
     """One clear notice that this session runs inside Jail, before the tool takes over the terminal."""
-    names = {'claude': 'Claude Code', 'codex': 'Codex', 'shell': 'A shell'}
     project = os.environ.get('JAIL_PROJECT', '/workspace')
     profile = os.environ.get('JAIL_PROFILE', 'default')
     network = 'no network' if os.environ.get('JAIL_NETWORK') == 'none' else 'network on'
     print(
-        f'\U0001f512 jail: {names[tool]} is running in a Jail container.\n   Only {project} is shared with it (read-write); {network}.\n   Sign-in and settings are kept in Jail profile "{profile}" for every project.',
+        f'\U0001f512 jail: {TITLES[tool]} is running in a Jail container.\n   Only {project} is shared with it (read-write); {network}.\n   Sign-in and settings are kept in Jail profile "{profile}" for every project.',
         file=sys.stderr,
         flush=True,
     )
@@ -315,8 +396,8 @@ def main():
     mounted = Path('/run/selected-profile')
     tool = sys.argv[1]
     args = sys.argv[2:]
-    if tool not in ('claude', 'codex', 'shell', 'exec'):
-        raise SystemExit('Select claude, codex, shell or exec')
+    if tool not in TOOLS:
+        raise SystemExit('Select ' + ', '.join(TOOLS))
     # Both tools' profiles, whatever was asked for: Codex and Claude Code can each be started from a shell,
     # an exec or the other tool, and every way in must get the profile's privacy, pin and defaults.
     init_profile(home, mounted)
@@ -333,8 +414,18 @@ def main():
         if not args:
             raise SystemExit('exec needs a command')
         command = args  # what you asked for, found on PATH as you'd expect
-    else:
+    elif HARNESSES[tool].bundled:
         command = [*PINNED[tool], *args]
+    else:
+        # The image's PATH, as in the shared container: a script such as Copilot CLI's finds its Node through it.
+        os.environ['PATH'] = IMAGE_PATH
+        always = HARNESSES[tool].command[1:]
+        found = shutil.which(program(tool), path=IMAGE_PATH)
+        if not found:
+            print(missing(tool), file=sys.stderr)
+            raise SystemExit(127)
+        os.environ.update(HARNESSES[tool].env)
+        command = [found, *always, *args]
     os.execvp(command[0], command)
 
 

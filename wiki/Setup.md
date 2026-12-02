@@ -25,6 +25,7 @@ Useful installer flags:
 
 | Flag | Behavior |
 | --- | --- |
+| `--yes` | Run every step without asking, and keep the `standard` rules without the template question. AppArmor changes still need their own flag. |
 | `--dry-run` | Print every command the installer would run without making changes. |
 | `--prereqs-only` | Install prerequisites and clone Jail if needed, then stop before running `jail setup`. |
 | `--dir PATH` | Choose where to clone when running `install.sh` outside an existing Jail checkout. |
@@ -33,6 +34,16 @@ Useful installer flags:
 | `--undo-apparmor-userns` | Remove the AppArmor sysctl file written by Jail and restore the runtime restriction. |
 
 Root can run `--prereqs-only` or `--undo-apparmor-userns`. In those modes, the installer uses the system root home and selects Python from system locations or that home. For normal user installs, you can point `JAIL_PYTHON` to a specific Python 3.12+ binary if needed.
+
+### Choosing a template on the first install
+
+The first `jail setup` at a terminal ends with one question when there is no `~/.config/jail/config.toml`. It lists the [profile templates](Profiles.md#starting-from-a-template), `research` first, with their descriptions and risks, and asks which one projects start from. Enter takes `research`, so read its risk line first.
+
+Choosing a listed template other than `standard` creates `config.toml` with a new profile named after the template, set as `[defaults] profile`. If a profile or home of that name is already there, the new one gets a number (`research-2`), so it never takes over existing sign-ins. The new profile has its own home. Projects without a profile in `config.toml` use it from their next start, so sign in there.
+
+`standard` writes nothing: without `config.toml`, Jail uses the default rules. An answer Jail does not know, Ctrl-C at the question, or an error before the file is in place also leaves no `config.toml` and no new home. The install is complete by then, so none of these undo it. The last line says what projects start with.
+
+`jail update`, a later `jail setup`, a setup without a terminal, `jail setup --no-prompt` and `install.sh --yes` never ask. To choose later, run `jail profile new NAME --template TEMPLATE` and set that name as [`[defaults] profile`](Configuration.md#example-configtoml).
 
 ## How the installed copy works
 
@@ -58,7 +69,7 @@ If prerequisites are missing, `install.sh` installs them with Homebrew. When Hom
 
 ### Debian 12
 
-Debian 12 ships an older system Python, so the bootstrap fetches Python 3.12 via `uv`. Jail pins the `uv` release and verifies its archive SHA-256 before unpacking it.
+Debian 12 ships an older system Python, so the bootstrap fetches Python 3.12 via `uv`. Jail pins the `uv` release and verifies its archive SHA-256 before unpacking it. CI checks this bootstrap in a Debian 12 container. Running Jail's containers on a Debian 12 host is not qualified yet; see [Verification](https://github.com/sn8kesec/jail/blob/main/VERIFICATION.md#qualifying-debian-12).
 
 ### Linux subordinate IDs
 
@@ -71,6 +82,8 @@ Ubuntu 24.04 restricts unprivileged user namespaces by default, which blocks Cod
 ```sh
 ~/jail/install.sh --lift-apparmor-userns
 ```
+
+OpenAI's [sandboxing guide](https://learn.chatgpt.com/docs/sandboxing) loads the `bwrap-userns-restrict` AppArmor profile instead, and lifts the restriction only as a last resort. That profile is for bubblewrap on the host. Nobody has checked whether it lets the bubblewrap inside a Jail container create its namespaces, so Jail still lifts the restriction.
 
 The installer writes `/etc/sysctl.d/60-jail-userns.conf` so the setting persists across reboots. If that file already exists, the installer refuses to overwrite it so you can review its contents first.
 
@@ -87,6 +100,17 @@ sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 &&
   sudo rm /etc/sysctl.d/60-jail-userns.conf
 ```
 
+### Windows 11 and WSL 2
+
+Windows is not supported yet, and Jail has no Windows command. Two read-only helpers check a machine ahead of that. From a Jail checkout, `scripts/jail.ps1` prints a report about a project folder, the installed WSL distributions, and `%USERPROFILE%\.ssh`; it changes nothing. It does not start WSL or contact a server, so it reports a network or WSL path without looking at it. `containers/windows.py` then explains the report with any Python 3.12 or newer:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\jail.ps1 -Project C:\src\app -Distro Ubuntu-24.04 > report.json
+python containers\windows.py report.json
+```
+
+The report contains folder names and account IDs, so read it before sharing it. `windows.py` exits with status 1 when a check fails, or 3 when nothing failed and part was not looked at. See [Verification](https://github.com/sn8kesec/jail/blob/main/VERIFICATION.md) for what has been tested.
+
 ## Diagnostics with jail doctor
 
 Run `jail doctor` whenever a project fails to start or after changing your Podman environment:
@@ -96,7 +120,7 @@ jail doctor
 jail doctor --json
 ```
 
-Doctor separates output into runtime readiness checks and pending account sign-ins. Runtime checks verify Python, rootless Podman, user ID mappings, the macOS Podman machine size, the installed controller, update source configuration, the container image, `config.toml`, legacy state roots, running relays, and saved desktop SSH entries. Doctor exits with status `1` if any runtime check fails.
+Doctor separates output into runtime readiness checks and pending account sign-ins. Runtime checks verify Python, rootless Podman, user ID mappings, the macOS Podman machine size, the installed controller, update source configuration, the container image, `config.toml`, legacy state roots, running relays, and saved desktop SSH entries with their aliases. Doctor exits with status `1` if any runtime check fails.
 
 If an older custom state root is still present on the host, Jail refuses to start containers until it is retired. Follow the retirement steps printed by `jail doctor` and check every Podman connection that used that root. For memory, PID, and VM size settings, see [Configuration](Configuration.md).
 
@@ -119,6 +143,8 @@ jail rollback
 Updates support HTTPS, SSH, and local Git repositories. Jail preserves your Git credential helper, SSH agent, and trusted configuration files. For SSH remotes, use your system OpenSSH configuration and static `Include` paths outside Jail projects; Jail ignores `GIT_SSH_COMMAND` and `core.sshCommand` during updates.
 
 Jail also inspects conditional Git config includes even when their conditions do not match the update mirror. Move any included Git config file outside agent-writable projects, or remove the include, before updating. If an existing installation tracks an unsupported `http://` or `git://` URL, update the remote in a trusted checkout and reinstall with `jail setup --from <checkout>`.
+
+Rolling back leaves running containers alone when the previous version can keep their relay policies, and otherwise stops those whose policy it may not read. See [relay updates](Network.md#ipv6-translation-and-relay-updates).
 
 ### Pre-release rollback boundary
 

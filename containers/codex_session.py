@@ -145,6 +145,31 @@ def main():
     os.execv('/usr/sbin/sshd', ['/usr/sbin/sshd', '-D', '-e', '-f', '/opt/agent-environment/codex-sshd.conf'])
 
 
+def session_setting(name):
+    """A setting from the host-mounted policy, None when it can't be read."""
+    try:
+        policy = json.loads(Path('/run/codex-policy/session.json').read_text())
+    except (OSError, ValueError):
+        return None
+    return policy.get(name) if isinstance(policy, dict) else None
+
+
+def relay_names():
+    """The relay's names in this container's own hosts file (--add-host): agent-proxy, and agent-proxy-open when it was
+    started in open mode. None without a relay. A start on another engine can rewrite the project's settings file."""
+    try:
+        rows = [line.partition('#')[0].split()[1:] for line in Path('/etc/hosts').read_text().splitlines()]
+    except (OSError, ValueError):
+        return set()
+    return {name for row in rows for name in row} & {'agent-proxy', 'agent-proxy-open'}
+
+
+def ssh_project():
+    """Project directory for interactive sshd sessions, from the host-mounted policy only."""
+    recorded = session_setting('project')
+    return recorded if isinstance(recorded, str) and recorded.startswith('/') else None
+
+
 def enter(argv):
     """Every session in the shared container starts here: a terminal's podman exec runs `enter -- COMMAND...`
     (jail_env.exec_command), and sshd runs `enter` for each SSH session of the desktop apps (ForceCommand in
@@ -153,6 +178,12 @@ def enter(argv):
     # The image's PATH, whatever the session arrived with: nothing in the profile home picks which codex or
     # claude a session runs.
     os.environ['PATH'] = '/opt/venv/bin:/usr/local/bin:/usr/bin:/bin'
+    relay = relay_names()
+    if not relay:  # sshd sets these for every session (codex-sshd.conf), and there is no relay to name
+        for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY'):
+            os.environ.pop(key, None)
+    if 'agent-proxy-open' in relay:
+        os.environ['NODE_USE_ENV_PROXY'] = '1'  # without it, Node's own fetch never asks the relay
     os.environ.update(common().provider_env())
     os.environ.update(client().git_env(os.environ))  # with the GitHub broker: git asks it
     if argv[:1] == ['--'] and argv[1:]:
@@ -160,9 +191,20 @@ def enter(argv):
             os.execvp(argv[1], argv[1:])
         except OSError as exc:  # as a shell reports it: 127 not found, 126 not runnable
             print(f'{argv[1]}: {exc.strerror}', file=sys.stderr)
+            session = common()
+            for tool, harness in session.HARNESSES.items():
+                if session.program(tool) == argv[1] and not harness.bundled and isinstance(exc, FileNotFoundError):
+                    print(session.missing(tool), file=sys.stderr)
             raise SystemExit(127 if isinstance(exc, FileNotFoundError) else 126) from None
     if argv:
         raise SystemExit('Usage: codex_session.py enter [-- COMMAND...]')
+    if os.isatty(0):
+        project = ssh_project()
+        if project:
+            try:
+                os.chdir(project)
+            except OSError:
+                pass
     # From sshd: run what the client asked for the way sshd runs it without a ForceCommand, through the
     # account's shell: a login shell when there's no command, otherwise SHELL -c COMMAND (sftp included). The
     # profile home, which every project of the profile can write, must not run code before an app's command or

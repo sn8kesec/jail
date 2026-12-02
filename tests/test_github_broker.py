@@ -133,14 +133,19 @@ def test_broker_serves_only_the_token_and_never_echoes_it_in_errors(key, tmp_pat
         return github(req, timeout)
     monkeypatch.setattr(broker.urllib.request, 'urlopen', opener)
     (tmp_path / 'binding.json').write_text(json.dumps(BINDING))
-    server_box = {}
+    server_box, started = {}, threading.Event()
     real = broker.ThreadingHTTPServer
     class Capture(real):
         def __init__(self, *a, **k):
-            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self
+            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self; started.set()
     monkeypatch.setattr(broker, 'ThreadingHTTPServer', Capture)
-    thread = threading.Thread(target=broker.serve, args=(tmp_path / 'binding.json', key), kwargs={'clients': {'127.0.0.1'}}, daemon=True); thread.start()
-    while 's' not in server_box: pass
+    def run_serve():
+        try:
+            broker.serve(tmp_path / 'binding.json', key, clients={'127.0.0.1'})
+        finally:
+            started.set()
+    thread = threading.Thread(target=run_serve, daemon=True); thread.start()
+    assert started.wait(10) and 's' in server_box, 'the broker did not start'
     port = server_box['s'].server_address[1]
     get = lambda path: urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{port}{path}', timeout=5)
     assert json.loads(get('/token').read())['token'] == TOKEN
@@ -166,24 +171,27 @@ def test_broker_answers_only_its_agent(key, tmp_path, monkeypatch):
     The broker won't start without the agent's address."""
     monkeypatch.setattr(broker.urllib.request, 'urlopen', FakeGitHub())
     (tmp_path / 'binding.json').write_text(json.dumps(BINDING))
-    server_box = {}
+    server_box, started = {}, threading.Event()
     class Capture(broker.ThreadingHTTPServer):
         def __init__(self, *a, **k):
-            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self
+            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self; started.set()
     monkeypatch.setattr(broker, 'ThreadingHTTPServer', Capture)
-    thread = threading.Thread(target=broker.serve, args=(tmp_path / 'binding.json', key),
-                              kwargs={'clients': {'10.89.0.254'}}, daemon=True)
+    def run_serve():
+        try:
+            broker.serve(tmp_path / 'binding.json', key, clients={'10.89.0.254'})
+        finally:
+            started.set()
+    thread = threading.Thread(target=run_serve, daemon=True)
     thread.start()
-    while 's' not in server_box:
-        assert thread.is_alive(), 'the broker did not start'
+    assert started.wait(10) and 's' in server_box and thread.is_alive(), 'the broker did not start'
     port = server_box['s'].server_address[1]
     for path in ('/token', '/info'):
         with pytest.raises((urllib.error.URLError, ConnectionError, http.client.HTTPException)):
             urllib.request.build_opener(urllib.request.ProxyHandler({})).open(f'http://127.0.0.1:{port}{path}', timeout=5)
     server_box['s'].shutdown()
-    started = subprocess.run([sys.executable, '-I', str(ROOT / 'containers/github_broker.py'), 'serve'],
-                             capture_output=True, text=True, timeout=30)
-    assert started.returncode == 2 and '--client' in started.stderr
+    started_cli = subprocess.run([sys.executable, '-I', str(ROOT / 'containers/github_broker.py'), 'serve'],
+                                 capture_output=True, text=True, timeout=30)
+    assert started_cli.returncode == 2 and '--client' in started_cli.stderr
 
 
 
@@ -191,20 +199,21 @@ def test_a_client_that_stops_sending_is_dropped(key, tmp_path, monkeypatch):
     """A connection that never finishes its request is closed after the request timeout, so the agent can't hold
     the broker's handlers (at most MAX_HANDLERS) until real GitHub requests fail."""
     monkeypatch.setattr(broker.urllib.request, 'urlopen', FakeGitHub())
-    monkeypatch.setattr(broker, 'REQUEST_TIMEOUT', 0.5)
+    monkeypatch.setattr(broker, 'REQUEST_TIMEOUT', 0.1)
     (tmp_path / 'binding.json').write_text(json.dumps(BINDING))
-    server_box = {}
+    server_box, started = {}, threading.Event()
     class Capture(broker.ThreadingHTTPServer):
         def __init__(self, *a, **k):
-            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self
+            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self; started.set()
     monkeypatch.setattr(broker, 'ThreadingHTTPServer', Capture)
-    thread = threading.Thread(target=broker.serve, args=(tmp_path / 'binding.json', key),
-                              kwargs={'clients': {'127.0.0.1'}}, daemon=True)
+    def run_serve():
+        try:
+            broker.serve(tmp_path / 'binding.json', key, clients={'127.0.0.1'})
+        finally:
+            started.set()
+    thread = threading.Thread(target=run_serve, daemon=True)
     thread.start()
-    deadline = time.monotonic() + 10
-    while 's' not in server_box:
-        assert thread.is_alive() and time.monotonic() < deadline, 'the broker did not start'
-        time.sleep(0.01)
+    assert started.wait(10) and 's' in server_box and thread.is_alive(), 'the broker did not start'
     try:
         with socket.create_connection(server_box['s'].server_address, timeout=5) as stalled:
             stalled.sendall(b'GET /info HTTP/1.1\r\n')  # and never the rest
@@ -224,29 +233,51 @@ def test_the_broker_runs_at_most_max_handlers_at_once(key, tmp_path, monkeypatch
     monkeypatch.setattr(broker, 'REQUEST_TIMEOUT', 30)  # long enough that only closing them frees the slots
     monkeypatch.setattr(broker, 'MAX_HANDLERS', 2)
     (tmp_path / 'binding.json').write_text(json.dumps(BINDING))
-    server_box = {}
+    server_box, started = {}, threading.Event()
     class Capture(broker.ThreadingHTTPServer):
         def __init__(self, *a, **k):
-            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self
+            super().__init__(('127.0.0.1', 0), *a[1:], **k); server_box['s'] = self; started.set()
     monkeypatch.setattr(broker, 'ThreadingHTTPServer', Capture)
-    threading.Thread(target=broker.serve, args=(tmp_path / 'binding.json', key),
-                     kwargs={'clients': {'127.0.0.1'}}, daemon=True).start()
-    deadline = time.monotonic() + 10
-    while 's' not in server_box:
-        assert time.monotonic() < deadline, 'the broker did not start'
-        time.sleep(0.01)
+    def run_serve():
+        try:
+            broker.serve(tmp_path / 'binding.json', key, clients={'127.0.0.1'})
+        finally:
+            started.set()
+    threading.Thread(target=run_serve, daemon=True).start()
+    assert started.wait(10) and 's' in server_box, 'the broker did not start'
     server, served = server_box['s'], threading.Event()
+    slots_full, waiting = threading.Event(), threading.Event()
+    acquire_lock, acquired = threading.Lock(), 0
+    real_acquire = server.slots.acquire
+
+    def probe_acquire(blocking=True, timeout=None):
+        nonlocal acquired
+        if blocking and timeout is None:
+            if not real_acquire(blocking=False):
+                waiting.set()
+                got = real_acquire()
+            else:
+                got = True
+        else:
+            got = real_acquire(blocking, timeout) if timeout is not None else real_acquire(blocking)
+        if got:
+            with acquire_lock:
+                acquired += 1
+                if acquired >= broker.MAX_HANDLERS:
+                    slots_full.set()
+        return got
+
+    monkeypatch.setattr(server.slots, 'acquire', probe_acquire)
     stalled = [socket.create_connection(server.server_address, timeout=5) for _ in range(2)]
     try:
         for s in stalled:
             s.sendall(b'GET /info HTTP/1.1\r\n')
-        while server.slots._value:  # both handlers taken
-            assert time.monotonic() < deadline, 'the stalled clients never got handlers'
-            time.sleep(0.01)
+        assert slots_full.wait(10), 'the stalled clients never got handlers'
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         threading.Thread(target=lambda: opener.open(f'http://127.0.0.1:{server.server_address[1]}/info',
                                                     timeout=10).status == 200 and served.set(), daemon=True).start()
-        assert not served.wait(1), 'a third handler ran'
+        assert waiting.wait(5), 'the third request never waited for a slot'
+        assert not served.is_set(), 'a third handler ran'
         stalled[0].close()
         assert served.wait(5), 'the request was never served once a slot was free'
     finally:

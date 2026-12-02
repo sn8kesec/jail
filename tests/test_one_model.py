@@ -769,6 +769,7 @@ def test_a_login_on_a_fresh_install_creates_its_state_folder(jail, monkeypatch, 
     env = jail.jail_env
     seen = {}
     monkeypatch.setattr(env, 'ensure', lambda p, state, *a, **k: seen.setdefault('exists', Path(state).is_dir()))
+    monkeypatch.setattr(env, 'inspect', lambda name: None)
     monkeypatch.setattr(env.subprocess, 'call', lambda *a, **k: 0)
     monkeypatch.setattr(env, 'login_command', lambda *a: ['true'])
     assert env.login(project, Path.home() / 'fresh/env-projects') == 0 and seen['exists']

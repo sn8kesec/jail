@@ -13,6 +13,7 @@ import importlib
 import ipaddress
 import json
 import os
+import subprocess
 import socket
 import sys
 from pathlib import Path
@@ -21,6 +22,7 @@ import pytest
 
 STUBS = ('podman', 'docker', 'docker-compose', 'podman-compose', 'gh')
 CREDENTIALS = ('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL',
+               'XAI_API_KEY', 'GEMINI_API_KEY', 'CURSOR_API_KEY',
                'GH_TOKEN', 'GITHUB_TOKEN', 'AWS_BEARER_TOKEN_BEDROCK', 'AWS_ACCESS_KEY_ID', 'AWS_SECRET_ACCESS_KEY',
                'AWS_SESSION_TOKEN', 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_OAUTH_TOKEN', 'SSH_AUTH_SOCK',
                'JAIL_PODMAN_CONNECTION', 'CONTAINER_CONNECTION', 'CONTAINER_HOST',
@@ -53,8 +55,18 @@ class FakeEngine:
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
 
+@pytest.fixture(scope='session')
+def stub_bindir(tmp_path_factory):
+    bindir = tmp_path_factory.mktemp('stub-bin')
+    for name in STUBS:
+        path = bindir / name
+        path.write_text(f'#!{sys.executable} -I\n{STUB}')
+        path.chmod(0o755)
+    return bindir
+
+
 @pytest.fixture(autouse=True)
-def hermetic_environment(tmp_path_factory, monkeypatch):
+def hermetic_environment(tmp_path_factory, monkeypatch, stub_bindir):
     home = tmp_path_factory.mktemp('home')
     for name, sub in (('HOME', ''), ('XDG_CONFIG_HOME', '.config'), ('XDG_CACHE_HOME', '.cache'),
                       ('XDG_DATA_HOME', '.local/share'), ('XDG_STATE_HOME', '.local/state')):
@@ -62,14 +74,20 @@ def hermetic_environment(tmp_path_factory, monkeypatch):
     for name in CREDENTIALS:
         monkeypatch.delenv(name, raising=False)
     state = tmp_path_factory.mktemp('stubs')
-    bindir = state / 'bin'
-    bindir.mkdir()
-    for name in STUBS:
-        path = bindir / name
-        path.write_text(f'#!{sys.executable} -I\n{STUB}')
-        path.chmod(0o755)
     monkeypatch.setenv('JAIL_TEST_STUBS', str(state))
-    monkeypatch.setenv('PATH', str(bindir) + os.pathsep + os.environ.get('PATH', ''))
+    monkeypatch.setenv('PATH', str(stub_bindir) + os.pathsep + os.environ.get('PATH', ''))
+    real, asked = subprocess.run, []
+
+    def run(argv, *args, **kwargs):
+        # Every engine operation looks up its route first, and on Linux asks right after whether Podman is remote.
+        if list(argv[-5:]) == ['system', 'connection', 'list', '--format', 'json']:
+            asked.append(argv)
+            return subprocess.CompletedProcess(argv, 0, stdout='[]', stderr='')
+        if asked and list(argv[1:]) == ['info', '--format', 'json']:
+            asked.clear()
+            return subprocess.CompletedProcess(argv, 0, stdout='{"host": {"serviceIsRemote": false}}', stderr='')
+        return real(argv, *args, **kwargs)
+    monkeypatch.setattr(subprocess, 'run', run)
     yield state
     if not (state / 'mode.json').exists() and (state / 'calls.jsonl').exists():
         pytest.fail('fast test invoked a real engine or GitHub command: ' + (state / 'calls.jsonl').read_text().strip())

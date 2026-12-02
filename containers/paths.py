@@ -41,6 +41,12 @@ RESERVED = (
 )
 
 
+def printable(text):
+    """Text for a terminal: control, bidi and other unprintable characters as escapes, so a name can't change what is
+    shown around it."""
+    return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode() for c in str(text))
+
+
 def plain(path):
     p = Path(path).expanduser()
     if p.is_symlink():
@@ -417,9 +423,9 @@ def mount_source_identity(what, path):
     info = path.lstat()
     if what != 'Configuration input' and stat.S_ISDIR(info.st_mode):
         return info.st_dev, info.st_ino
-    if what != 'Project' and stat.S_ISREG(info.st_mode):
+    if what not in ('Project', 'Worktree') and stat.S_ISREG(info.st_mode):
         return None
-    kind = {'Project': 'a directory', 'Configuration input': 'a regular file'}
+    kind = {'Project': 'a directory', 'Worktree': 'a directory', 'Configuration input': 'a regular file'}
     raise ValueError(f'{what} {path} must be {kind.get(what, "a regular file or directory")}')
 
 
@@ -444,7 +450,7 @@ def recheck_mount_sources(sources, *, previous=None):
             )
         outside_protected(p, what)
         outside_credentials(p, what)
-        if what == 'Project' and not p.is_dir():
+        if what in ('Project', 'Worktree') and not p.is_dir():
             raise ValueError(f'{what} {p} must be a directory')
         if what == 'Configuration input' and not p.is_file():
             raise ValueError(f'{what} {p} must be a regular file')
@@ -459,7 +465,15 @@ def recheck_mount_sources(sources, *, previous=None):
             continue
         if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != expected:
             raise ValueError(f'{what} {p} was replaced after Jail checked it')
-        workspace(p)
+        try:
+            workspace(p)
+        except ValueError as exc:
+            if what == 'Worktree':
+                import worktrees
+
+                project = next(source for kind, source, _ in sources if kind == 'Project')
+                raise ValueError(f'{what} {p}: {exc}. To start without it: {worktrees.words("remove", project, p)}')
+            raise
         after = p.lstat()
         if (after.st_dev, after.st_ino) != expected:
             raise ValueError(f'{what} {p} was replaced while Jail checked it')

@@ -333,11 +333,11 @@ def bind(project, repos, permissions=(), assignee=None, opener=None, app='defaul
             'app': app,
         }
     )
-    from jail_env import project_lock, require_current_broker_controller
+    from jail_env import project_lock, require_current_controller
     from paths import launch_lock
 
     with project_lock(project), launch_lock():
-        require_current_broker_controller()
+        require_current_controller()
         if app_settings(app) != settings:
             raise ValueError(f'GitHub App {app!r} changed during bind; run jail github bind again')
         write_private(binding_path(project), json.dumps(binding, indent=2) + '\n')

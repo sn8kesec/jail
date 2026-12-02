@@ -7,12 +7,13 @@ Jail separates your work along two axes: each project gets its own container, an
 - [Shared project containers](#shared-project-containers)
 - [Profiles and account isolation](#profiles-and-account-isolation)
 - [Signing in](#signing-in)
+- [Your own rules and skills](#your-own-rules-and-skills)
 - [Temporary containers](#temporary-containers)
 - [Claude privacy settings](#claude-privacy-settings)
 
 ## Shared project containers
 
-By default, every command for a project uses that project's shared container. Claude Code, Codex, interactive shells, and connected desktop apps all share the same container instance and see the same project directory mounted writable at `/workspace` (and at its host path where supported). Other projects stay outside the mount.
+By default, every command for a project uses that project's shared container. Claude Code, Codex, interactive shells, and connected desktop apps all share the same container instance and see the same project directory mounted writable at its host path (falling back to `/workspace` when the host path is reserved inside the container). Other projects stay outside the mount.
 
 ```sh
 # Start the shared container and open Claude Code or Codex interactively
@@ -32,7 +33,7 @@ jail status
 jail stop
 ```
 
-When an image update, profile change, provider file edit, or shared allowlist change requires replacing a container, Jail replaces it automatically on the next start if no sessions are active. If a terminal, desktop app, or Remote Control session is still running, finish those sessions first or pass `--restart` to force replacement.
+When an image update, profile change, network mode change, provider file edit, or shared allowlist change requires replacing a container, Jail replaces it automatically on the next start if no sessions are active. If a terminal, desktop app, or Remote Control session is still running, finish those sessions first or pass `--restart` to force replacement.
 
 ## Profiles and account isolation
 
@@ -54,6 +55,52 @@ jail profile use work /path/to/project
 # Show the profile's settings and assigned projects
 jail profile show work
 ```
+
+### Starting from a template
+
+A template is a reviewed set of profile settings that ships with Jail. `jail profile templates` lists each one with what it sets and its main risk. `jail profile new NAME --template TEMPLATE` writes those settings into the new `[profiles.NAME]` table, where you can read and edit them like any other setting.
+
+```sh
+# List the shipped templates
+jail profile templates
+
+# Create a profile from one
+jail profile new work --template standard
+```
+
+The `standard` template writes `network = ["default"]`, the same [relay presets](Network.md#presets-and-default-allowlist) a profile gets with no `network` setting. The `open` template writes `network_mode = "open"`, which allows any public hostname on port 443 through the relay and logs each connection on the host; read [Open mode](Network.md#open-mode) before you use it. The `research` template writes `network = ["default", "research", "registries"]`, which adds reviewed documentation sites and package registries to the default rules; see [Presets](Network.md#presets-and-default-allowlist) for what it does not prevent. The `sealed` template writes `network = ["anthropic", "openai"]` and `network_strict = true`: the model providers' hosts, no other source of hosts, and no web tools in the CLIs. Remove the provider you do not use, and read [what a strict profile does not prevent](Security.md#what-a-strict-profile-does-not-prevent) first. Use it with `--temp --fresh-home --profile NAME` when a run should leave no home behind. The `offline` template writes `network_mode = "none"`: no relay and no route out, so no agent CLI can reach its model. It is for `jail shell` and `jail exec`; read [No network](Network.md#no-network). A template sets only `privacy`, `network`, `network_mode` and `network_strict`. Settings tied to one machine or account (`github_app`, `provider_env`, `ca_file` and the ChatGPT workspace pin) are yours to add. Templates live in [profiles/templates.json](https://github.com/sn8kesec/jail/blob/main/profiles/templates.json) and change through a pull request. A later change to a template does not alter profiles already created from it.
+
+The first `jail setup` at a terminal offers the same templates for the [default profile](Setup.md#choosing-a-template-on-the-first-install).
+
+### Choosing a provider
+
+A provider preset sets up a profile for one public model provider. `jail profile providers` lists the presets with their hosts. `jail profile new NAME --provider PROVIDER`, with or without `--template`, writes two ordinary settings into the new profile: `allow_hosts` with the provider's hosts, and `provider_env` with the path `~/secure/NAME.json`.
+
+```sh
+# List the shipped providers
+jail profile providers
+
+# Create a profile for one
+jail profile new work --provider zai
+
+# Create a profile whose rules allow that provider alone
+jail profile new work-eval --template sealed --provider zai
+```
+
+The command prints an example key file and the provider's guide. You create the file and put the key in it. Jail creates no key file, and sessions of the profile refuse to start until it is there and its placeholders are replaced. Do not open `~/secure`, or a folder around it, as a project or `--input`: an agent there could read the key. A preset holds hosts, variable names and the provider's public address; it holds no key and no model ID. Set model names in the profile's own Claude Code or Codex settings.
+
+With `--template sealed`, `network` becomes `[]`, so the profile's rules allow the provider's hosts and nothing else. A project bound to the GitHub broker cannot use such a profile. It is not verified whether Claude Code's first start in an empty home needs an Anthropic host; if it stops there, create another profile, under another name, without `sealed`. With the other templates the default rules still allow `api.anthropic.com` and `api.openai.com`:
+
+- If `ANTHROPIC_BASE_URL` is missing from the key file, Claude Code sends the provider's key to Anthropic.
+- If the file holds `OPENAI_API_KEY`, a program that uses that variable for OpenAI itself sends the provider's key to OpenAI.
+
+`offline` reaches no provider and is refused. An `env` value in the profile's `settings.json` overrides the key file, and an agent can write that file.
+
+Codex also needs a provider table in its `config.toml`, because the table names a model. Copy it from the guide the command prints, with the changes printed beside it, or seed it with `--settings-dir`. A temporary run has a home of its own: pass `--settings-dir` when a run first creates it. Presets without a Codex line have no checked setup for Codex.
+
+The command refuses a name whose key file, home, broker home or T3 Code home already exists: an old home can hold a sign-in, or settings that send the new key to another address. A temporary run's home volume from an earlier profile of the same name is not checked. If there was one, use `--fresh-home` on every temporary run until you remove that volume. Outside `sealed`, a project bound to the GitHub broker starts in a home of its own; seed its settings with `jail github seed-settings`.
+
+After the command, nothing reads the preset again. Presets live in [profiles/providers.json](https://github.com/sn8kesec/jail/blob/main/profiles/providers.json) and change through a pull request. The shipped ones follow each provider's guide for its international service. None was tried with a live account.
 
 ### Profile selection order
 
@@ -86,6 +133,22 @@ github-login
 
 Sign-ins persist in `~/.local/share/jail/homes/<profile>` across container restarts and updates. For narrower, repository-scoped GitHub access, see [GitHub](GitHub.md).
 
+Jail sets Claude Code's status line to its own (`/opt/venv/bin/python -I /opt/jail-statusline/statusline.py`) whenever the profile's `~/.claude/settings.json` has no `statusLine` or sets it to `null`. A profile that sets its own keeps it at every start.
+
+## Your own rules and skills
+
+Jail ships no personal skills or rules beyond the [Git workflow kit](GitHub.md). To use your own, install them once from `jail shell`, the same way as on any Linux machine. What an installer writes in the profile's home, such as `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, skill folders, and hooks in `~/.claude/settings.json` and `~/.codex/config.toml`, stays across container restarts and Jail updates. Every project that uses the profile's shared container sees it. A project bound to the [GitHub App broker](GitHub.md#scoped-access-with-the-github-app-broker) has a separate home, and a [temporary container](#temporary-containers) has its own volume, so install there too if you need the rules in those.
+
+Jail keeps your other settings, hooks and instruction text. At each start it changes only these:
+
+- Claude settings: its status line when none is set, its quiet-traffic variables when missing, the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) while the profile uses the relay (removed again with `network_mode = "none"`), its own marker keys in `env`, and the profile's [privacy setting](#claude-privacy-settings), which can add, remove or set aside flags.
+- Codex settings: `project_doc_max_bytes = 65536` when unset, and the profile's ChatGPT workspace pin with `forced_login_method`. A different pin stops the start instead of being overwritten.
+- The Git workflow kit's section between its own markers and its deny rules, once per kit version. A section you delete stays deleted until the kit changes; see [GitHub](GitHub.md) to opt out.
+
+An installer that writes its rules between its own markers and adds a session-start hook that updates them keeps itself current through that hook, as it would on any machine. The check behind this page ran the installer and its update command by hand in a disposable profile home; it did not start a real session.
+
+Every agent on the profile can use the profile's `gh` sign-in. If that account can push to your rules repository, an agent can change the rules that every project of the profile, and every other machine that installs them, picks up at its next start. Give the profile read-only access to that repository, for example a fine-grained token with read-only Contents on it or a separate account, or protect its default branch. Branch protection stops the spread to other machines; any project on the profile can still edit the installed copy in the shared home.
+
 ## Temporary containers
 
 Pass `--temp` to launch a separate one-off container beside the project's shared container. When you exit, Jail removes the temporary container, its egress relay, and its networks.
@@ -103,7 +166,7 @@ jail claude . --temp --fresh-home -i
 
 By default, a temporary run keeps its Podman home volume after exit so you only have to sign in once per tool and profile. Add `--fresh-home` to delete that volume on exit, or `--volume jail-<id>-home` to attach an existing Jail home volume.
 
-Passing `--input`, `--settings-dir`, `--provider-env`, `--ca-file`, `--image`, or a non-`relay` `--network` mode also selects a temporary run. Add `--dry-run` to print the generated `podman run` arguments without starting a container. For temporary network options, see [Network modes](Network.md#network-modes).
+Passing `--input`, `--settings-dir`, `--provider-env`, `--ca-file`, `--image`, or most `--network` values also selects a temporary run; [Network modes](Network.md#network-modes) lists which. Add `--dry-run` to print the generated `podman run` arguments without starting a container. For the images Jail can build, see [Workload images](Configuration.md#workload-images).
 
 ## Claude privacy settings
 
