@@ -1,5 +1,5 @@
 cli_auth_credentials_store = "file"
 sandbox_mode = "workspace-write"
 approval_policy = "on-request"
-approvals_reviewer = "user"
+approvals_reviewer = "auto_review"
 project_doc_max_bytes = 65536

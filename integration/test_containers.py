@@ -229,7 +229,7 @@ def test_a_profiles_provider_variables_and_ca_reach_shared_container_sessions(pr
     assert run('podman', 'exec', agent, 'cat', managed, check=True).stdout == IT_MANAGED_SETTINGS
     assert run('podman', 'exec', agent, 'sh', '-c', f': > {managed}').returncode != 0
     # A --temp container on the same profile mounts it the same way.
-    temp = run('jail', 'exec', str(project), '--temp', '--', 'sh', '-c', f'cat {managed} && ! : > {managed}',
+    temp = run('jail', 'exec', str(project), '--temp', '--', 'sh', '-c', f'cat {managed} && ! ( : > {managed} )',
                timeout=600, check=True)
     assert IT_MANAGED_SETTINGS in temp.stdout, temp.stdout
 
@@ -701,7 +701,7 @@ def check_web_tools_denied(found):
     assert requirements['allowedWebSearchModes'] == ['disabled'], requirements
     assert sorted(requirements['allowedSandboxModes']) == ['read-only', 'workspace-write'], requirements
     assert requirements['allowedApprovalPolicies'] == ['on-request'], requirements
-    assert requirements['allowedApprovalsReviewers'] == ['user'], requirements
+    assert set(requirements['allowedApprovalsReviewers']) == {'auto_review', 'user'}, requirements
     assert found['changed'] == []
 
 
@@ -719,7 +719,7 @@ def test_the_web_tool_probe_sees_the_tools_without_a_strict_profile(network_prof
         assert all(tools in (['WebFetch', 'WebSearch'], ['web_search']) for tools in offered), found['claude']
         assert all(offered == ['web_search'] for offered in found['codex']['offered']), found['codex']
         assert not found['requirements'].get('allowedWebSearchModes') and found['changed'] == [], found
-        assert found['requirements']['allowedApprovalsReviewers'] == ['user'], found
+        assert set(found['requirements']['allowedApprovalsReviewers']) == {'auto_review', 'user'}, found
 
 
 def test_a_strict_profile_denies_the_web_tools_in_shared_sessions(network_profile):

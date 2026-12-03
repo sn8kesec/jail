@@ -225,7 +225,7 @@ def test_every_way_in_initialises_both_profiles_and_runs_the_preflight(session, 
     assert f'forced_chatgpt_workspace_id = "{PIN}"' in (home / '.codex/config.toml').read_text()
 
 
-def test_codex_doc_limit_applies_to_existing_and_seeded_profiles_and_keeps_custom_values(session, tmp_path, monkeypatch):
+def test_codex_defaults_fill_missing_keys_and_keep_saved_values(session, tmp_path, monkeypatch):
     import tomllib
 
     monkeypatch.setattr(session, 'default_git_workflow', lambda native, t: None)
@@ -240,10 +240,18 @@ def test_codex_doc_limit_applies_to_existing_and_seeded_profiles_and_keeps_custo
     session.init_profile(home, tmp_path / 'no-seed')
     parsed = tomllib.loads((home / '.codex/config.toml').read_text())
     assert parsed['project_doc_max_bytes'] == 65536 and parsed['model'] == 'gpt-6.2-sol'
+    assert parsed['approvals_reviewer'] == 'auto_review'
 
-    (home / '.codex/config.toml').write_text('project_doc_max_bytes = 49152\n')
+    configured = 'project_doc_max_bytes = 49152\napprovals_reviewer = "user"\n'
+    (home / '.codex/config.toml').write_text(configured)
     session.init_profile(home, tmp_path / 'no-seed')
-    assert tomllib.loads((home / '.codex/config.toml').read_text())['project_doc_max_bytes'] == 49152
+    assert (home / '.codex/config.toml').read_text() == configured
+
+    (home / '.codex/config.toml').write_text('approvals_reviewer = "user"\n')
+    session.init_profile(home, tmp_path / 'no-seed')
+    assert tomllib.loads((home / '.codex/config.toml').read_text()) == {
+        'approvals_reviewer': 'user', 'project_doc_max_bytes': 65536,
+    }
 
 
 @pytest.mark.parametrize('tool', ['claude', 'codex'])

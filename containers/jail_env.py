@@ -2558,7 +2558,7 @@ def checklist(project, state, offline=False):
             (
                 None,
                 'T3 Code',
-                f'Settings > Environments > Add Environment > SSH > {name}, folder {folder}; set Codex permission mode to Auto-accept edits or Auto. Uses the Claude Code and Codex sign-ins above.',
+                f'Settings > Environments > Add Environment > SSH > {name}, folder {folder}; set Codex permission mode to Auto (automatic review) or Auto-accept edits (you review). Uses the Claude Code and Codex sign-ins above.',
             )
         )
     return profile, steps
