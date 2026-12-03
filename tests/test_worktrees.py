@@ -28,6 +28,7 @@ def git(folder, *args, env=None, check=True):
 def repository(path):
     path.mkdir(parents=True)
     git(path, 'init', '-q', '-b', 'main')
+    git(path, 'config', 'maintenance.auto', 'false')  # a background run would change the folder under a test
     git(path, 'commit', '-q', '--allow-empty', '-m', 'one')
     return path
 
@@ -460,6 +461,21 @@ def test_a_provider_file_in_a_worktree_is_refused(world, tree):
     path.unlink()
     world.add(tree)  # the profile gets the file later
     path.write_text(f'version = 1\n[profiles.work]\nprovider_env = "{secret}"\n')
+    with pytest.raises(ValueError, match='which the profile mounts'):
+        world.start(profile='work')
+
+
+def test_a_managed_settings_file_in_a_worktree_is_refused(world, tree):
+    policy = tree / 'managed-settings.json'
+    policy.write_text('{}')
+    path = Path.home() / '.config/jail/config.toml'
+    path.parent.mkdir(parents=True)
+    path.write_text(f'version = 1\n[profiles.work]\nmanaged_settings = "{policy}"\n[projects."{world.project}"]\nprofile = "work"\n')
+    with pytest.raises(ValueError, match='which the profile mounts'):
+        world.add(tree)
+    path.unlink()
+    world.add(tree)  # the profile gets the file later
+    path.write_text(f'version = 1\n[profiles.work]\nmanaged_settings = "{policy}"\n')
     with pytest.raises(ValueError, match='which the profile mounts'):
         world.start(profile='work')
 

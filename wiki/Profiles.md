@@ -8,6 +8,7 @@ Jail separates your work along two axes: each project gets its own container, an
 - [Profiles and account isolation](#profiles-and-account-isolation)
 - [Signing in](#signing-in)
 - [Your own rules and skills](#your-own-rules-and-skills)
+- [Continuing a session in Jail](#continuing-a-session-in-jail)
 - [Temporary containers](#temporary-containers)
 - [Claude privacy settings](#claude-privacy-settings)
 
@@ -148,6 +149,48 @@ Jail keeps your other settings, hooks and instruction text. At each start it cha
 An installer that writes its rules between its own markers and adds a session-start hook that updates them keeps itself current through that hook, as it would on any machine. The check behind this page ran the installer and its update command by hand in a disposable profile home; it did not start a real session.
 
 Every agent on the profile can use the profile's `gh` sign-in. If that account can push to your rules repository, an agent can change the rules that every project of the profile, and every other machine that installs them, picks up at its next start. Give the profile read-only access to that repository, for example a fine-grained token with read-only Contents on it or a separate account, or protect its default branch. Branch protection stops the spread to other machines; any project on the profile can still edit the installed copy in the shared home.
+
+## Continuing a session in Jail
+
+`jail resume` continues a Claude Code session from this computer in the project's shared container. It finds sessions written by Claude Code in a terminal, T3 Code, Claude Desktop's local Code sessions, and cmux, because all of them keep their history in Claude's own folder (`~/.claude`, or `CLAUDE_CONFIG_DIR`). It also lists sessions that already run in the profile's Jail home, and reopens those without copying.
+
+```sh
+# Choose from the sessions of this folder, its subfolders, and its Git worktrees
+jail resume
+
+# List them, or those of every folder
+jail resume --list
+jail resume --list --all
+
+# Continue one by ID, by the start of its ID, or by its title
+jail resume 1a2b3c4d
+
+# See the plan; this and --list write nothing at all
+jail resume 1a2b3c4d --dry-run
+```
+
+Close the session on this computer first. Jail refuses one that is open in a Claude process. It also refuses one written in the last two minutes, unless you pass `--force`, and one whose files change while they are copied.
+
+Before anything is copied, Jail shows a plan and asks. The plan names what is copied, who can read it, what is mounted, which worktrees it would add, and what stays behind. The copy goes into the profile's home, so every project on that profile can read it (a project bound to the GitHub broker has a home of its own).
+
+| What | What happens |
+| --- | --- |
+| Transcript, tool results, subagent transcripts | Copied as they are. Earlier messages name tool results by their path on this computer, so Jail's copy is also mounted there, read-only. |
+| Scratch files | Copied to `/home/agent/.jail-imports/<import>/scratch`, up to 200 MB and 20,000 files. Git checkouts, links, sockets, and credential files (by name, such as `.npmrc`, `.netrc`, `.env` and `.env.local`) are left out and listed. `--no-scratch` leaves all of it out. |
+| Project memory | Copied only with `--memory`, to `/home/agent/.jail-imports/<import>/memory`. Claude does not load it by itself there. |
+| Git worktrees the session used | Each one is proposed, and each needs your yes. It then stays mounted as with [`jail worktree add`](Configuration.md#git-worktrees). `--no-worktrees` proposes none. |
+| Settings, hooks, MCP servers, sign-ins, background tasks | Never copied. The plan lists the MCP servers the session used and the commands that the project's image lacks, or says that is unknown. |
+| Permission mode | `jail resume` passes `--permission-mode default` at every launch. It has not been verified with the image's Claude that this wins over a mode in the profile's settings or the copied session, so check the mode before you work. Choose another one in the session. |
+
+The session opens in its own folder if the container has that folder, otherwise at the project root. When it ran in a linked worktree, the project is the repository's main worktree, whose network rules, GitHub binding, profile and desktop entry apply.
+
+Claude opens a fork of the copy under a new session ID. The session on this computer never changes. Run `jail resume` again to reopen the fork. `--again` starts a second fork, beside a running one when the tool results are unchanged. If the session on this computer went on since the copy, Jail asks which of the two you want. To replace its copy with the newer one, Jail must have written that copy itself and the file must be unchanged since.
+
+Use `jail resume` to come back, not `claude --resume` in the container. Claude keeps the system prompt it recorded on your computer, and `jail resume` turns that off at every launch. It also tells the agent which paths moved: scratch files, the project when it opens at `/workspace`, and tool results when they cannot be mounted where they were. A plain `claude --resume` in the container shows the agent the old prompt.
+
+With `--yes` Jail accepts the plan without asking, for scripts. It then mounts only worktrees named with `--worktree PATH`, and refuses possible secrets unless you add `--allow-secrets`. A changed mount replaces the project's container. While something runs in it, that needs `--restart`. When an import fails after you approved a worktree, the worktree stays approved and Jail says so.
+
+Refused, with the reason: Codex sessions, T3 thread links (name the Claude session instead), handoff briefs for another tool (`--into`), a session of a newer Claude Code than the image's, and a session of another folder (open that folder with `--project`).
 
 ## Temporary containers
 

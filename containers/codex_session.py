@@ -177,9 +177,9 @@ def enter(argv):
     (jail_env.exec_command), and sshd runs `enter` for each SSH session of the desktop apps (ForceCommand in
     codex-sshd.conf). It adds the profile's provider variables and operator CA (session.provider_env), as a
     --temp session gets them, and with the GitHub broker points git at it; then runs what was asked for."""
-    # The image's PATH, whatever the session arrived with: nothing in the profile home picks which codex or
-    # claude a session runs.
-    os.environ['PATH'] = '/opt/venv/bin:/usr/local/bin:/usr/bin:/bin'
+    # The image's PATH and then the profile's plugins, whatever the session arrived with: nothing in the profile home
+    # picks which codex or claude a session runs.
+    os.environ['PATH'] = common().with_plugins('/opt/venv/bin:/usr/local/bin:/usr/bin:/bin')
     relay = relay_names()
     if not relay:  # sshd sets these for every session (codex-sshd.conf), and there is no relay to name
         for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY'):

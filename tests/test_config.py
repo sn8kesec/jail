@@ -71,9 +71,18 @@ def test_a_full_file_parses(jail):
         'ca_file': None,
         'managed_settings': None,
         'image': None,
+        'plugins': None,
     }
     assert data['projects'] == {str((Path.home() / 'work/api').resolve()): {'profile': 'work', 'allow_hosts': None,
                                                                            'image': None}}
+
+
+def test_a_profile_keeps_managed_settings_and_plugins_together(jail, tmp_path):
+    policy = tmp_path / 'managed.json'
+    policy.write_text('{}')
+    write(f'version = 1\n[profiles.w]\nmanaged_settings = "{policy}"\nplugins = ["hello"]\n')
+    settings = jail.config.load()['profiles']['w']
+    assert settings['managed_settings'] == str(policy) and settings['plugins'] == ['hello']
 
 
 @pytest.mark.parametrize('text, message', [

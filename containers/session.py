@@ -71,6 +71,12 @@ TOOLS = (*HARNESSES, 'shell', 'exec')
 TITLES = {**{name: h.title for name, h in HARNESSES.items()}, 'shell': 'A shell', 'exec': 'A command'}
 IMAGE_VENV = Path('/opt/venv')
 IMAGE_PATH = '/opt/venv/bin:/usr/local/bin:/usr/bin:/bin'
+PLUGIN_BIN = Path('/opt/jail-plugins/bin')  # the profile's approved plugins, mounted read-only (plugins.py)
+
+
+def with_plugins(path):
+    """Last, so a plugin's command never stands in for one that was on PATH already."""
+    return f'{path}:{PLUGIN_BIN}' if PLUGIN_BIN.is_dir() else path
 
 
 def prepare_python(home):
@@ -382,7 +388,7 @@ def main():
     home = Path.home()
     venv = prepare_python(home)
     os.environ['VIRTUAL_ENV'] = str(venv)
-    os.environ['PATH'] = (
+    os.environ['PATH'] = with_plugins(
         f'{home}/.local/bin:{home}/.npm-global/bin:{venv}/bin:/opt/venv/bin:/usr/local/bin:/usr/bin:/bin'
     )
     os.environ['CLAUDE_CONFIG_DIR'] = str(home / '.claude')
@@ -418,7 +424,7 @@ def main():
         command = [*PINNED[tool], *args]
     else:
         # The image's PATH, as in the shared container: a script such as Copilot CLI's finds its Node through it.
-        os.environ['PATH'] = IMAGE_PATH
+        os.environ['PATH'] = with_plugins(IMAGE_PATH)
         always = HARNESSES[tool].command[1:]
         found = shutil.which(program(tool), path=IMAGE_PATH)
         if not found:

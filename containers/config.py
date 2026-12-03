@@ -13,6 +13,7 @@ may mount (paths.config_dir, invariant 3).
   [profiles.work]
   privacy = "strict"                       # or "standard"; unset keeps the profile's settings.json markers
   codex = { chatgpt_workspace = "<uuid>" }
+  plugins = ["name"]                       # installed with jail plugin add
   [projects."~/work/api"]
   profile = "work"
 
@@ -40,6 +41,7 @@ from paths import config_dir
 
 VERSION = 1
 PROFILE_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}')
+PLUGIN_NAME = re.compile(r'[a-z0-9][a-z0-9-]{0,39}')
 RESOURCE_KEYS = ('reserve_gib', 'pids', 'min_vm_cpus', 'min_vm_gib')
 PRIVACY = ('standard', 'strict')
 NETWORK_MODES = ('relay', 'open', 'none')
@@ -139,6 +141,7 @@ def validate(data):
                 'ca_file',
                 'managed_settings',
                 'image',
+                'plugins',
             ),
             where,
         )
@@ -168,6 +171,13 @@ def validate(data):
             fail(f'{where} network_strict must be true or false')
         if strict and mode == 'open':
             fail(f'{where} network_strict allows listed hosts only, so network_mode cannot be "open"')
+        plugins = table.get('plugins')
+        if plugins is not None and (
+            not isinstance(plugins, list)
+            or not all(isinstance(n, str) and PLUGIN_NAME.fullmatch(n) for n in plugins)
+            or len(set(plugins)) != len(plugins)
+        ):
+            fail(f'{where} plugins must be a list of different plugin names, such as ["xreview"]')
         app = table.get('github_app')
         if app is not None and (not isinstance(app, str) or not PROFILE_NAME.fullmatch(app)):
             fail(f'{where} github_app must be the name of an App from jail github configure --app')
@@ -190,6 +200,7 @@ def validate(data):
             'provider_env': files.get('provider_env'),
             'ca_file': files.get('ca_file'),
             'managed_settings': files.get('managed_settings'),
+            'plugins': plugins,
         }
 
     def known(name, where):
@@ -294,6 +305,7 @@ UNSET = dict.fromkeys(
         'ca_file',
         'managed_settings',
         'image',
+        'plugins',
     )
 )
 
@@ -619,7 +631,8 @@ def place(text, kind, key, setting, literal, replace=True):
     end = re.compile(r'^[ \t]*\[', re.M).search(text, header.end())
     body = text[header.end() : end.start() if end else len(text)]
     line = re.compile(
-        rf'^[ \t]*{re.escape(setting)}[ \t]*=[ \t]*(?:"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\')?[ \t]*(#.*)?$', re.M
+        rf'^[ \t]*{re.escape(setting)}[ \t]*=[ \t]*(?:"(?:[^"\\\n]|\\.)*"|\'[^\'\n]*\'|\[[^\]\n#]*\])?[ \t]*(#.*)?$',
+        re.M,
     )
     if setting in data[kind][keys[0]]:
         if not line.search(body):
@@ -641,3 +654,16 @@ def use_profile(project, profile):
         return place(text, 'projects', project, 'profile', quoted(profile))
 
     edit(change)
+
+
+def set_plugins(profile, change):
+    """Replace a profile's plugins with change(the ones it has), read and written under one lock."""
+
+    def write(text):
+        profiles = tomllib.loads(text).get('profiles') or {}
+        if profile != 'default' and profile not in profiles:
+            raise ValueError(f'profile {profile} is not in {path()}; create it with: jail profile new {profile}')
+        names = change(list((profiles.get(profile) or {}).get('plugins') or ()))
+        return place(text, 'profiles', profile, 'plugins', f'[{", ".join(map(quoted, names))}]')
+
+    edit(write)
