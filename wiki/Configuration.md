@@ -46,6 +46,7 @@ Each `[profiles.<name>]` table accepts the following keys:
 | `github_app` | Name of a GitHub App configured with `jail github configure --app NAME`. Rebind projects if you switch Apps. |
 | `provider_env` | Path to a JSON object mapping supported provider environment variable names to string values, such as `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` or `CURSOR_API_KEY`. An earlier version refuses a file that holds a name it does not know, so remove newer names before `jail rollback`. |
 | `image` | Official image a project using this profile starts with, when the project has no saved choice: `"env"`, `"lean"` or `"dev"`. See [Workload images](#workload-images). |
+| `plugins` | List of installed [plugins](#plugins) this profile's containers get, such as `["xreview"]`. |
 | `ca_file` | Path to a PEM certificate authority file that Jail adds to the container's system trust bundle. |
 | `managed_settings` | Path to a JSON object of Claude Code settings that Jail mounts read-only as Claude Code's managed policy. |
 
@@ -211,5 +212,86 @@ A project keeps the exact image it was switched to. Adding another image under t
 A [strict profile](Network.md#strict-profiles) refuses a custom image at every launch. `jail image use env PROJECT` is the way out. `--image` still runs any image in a temporary container, without these checks.
 
 The checks catch accidents and stale bases. They do not make a hostile image safe. See [Security](Security.md#custom-images).
+
+## Plugins
+
+### Claude Code and Codex plugins
+
+Use `jail plugin native` to manage the plugins Claude Code or Codex loads. Run it from your project or pass `--project FOLDER`. The command uses the project's Jail profile unless you pass `--profile NAME`. Projects that share a home share the provider's plugin settings. A project using the GitHub App broker has its own home for that grant, and temporary runs use separate home volumes.
+
+Register a marketplace, then install the plugin you want by name. The part after `@` is the name in the marketplace manifest.
+
+```sh
+jail plugin native claude marketplace add ./team-skills
+jail plugin native claude install notes@team-skills
+jail plugin native claude list
+
+jail plugin native codex marketplace add ./team-tools
+jail plugin native codex install review@team-tools
+jail plugin native codex list
+```
+
+Relative paths start at the project inside the container. Run installs and updates from a project where the local marketplace path is available. You can also pass a repository address that the provider supports and the profile can reach. A local plugin folder needs an entry in a native marketplace, even if that marketplace lists only one plugin.
+
+Claude Code uses `.claude-plugin/marketplace.json` and `.claude-plugin/plugin.json`. Codex uses `.agents/plugins/marketplace.json` and accepts plugin packages with a root `plugin.json` or the compatibility manifest `.codex-plugin/plugin.json`. [Claude Code marketplace guide](https://code.claude.com/docs/en/plugins/create-marketplace) · [Codex plugin packaging guide](https://developers.openai.com/plugins/build/plugins)
+
+`list` shows installed plugins. Codex returns that list as JSON. With either provider, `list --available` also includes plugins you can install. Use `marketplace list` to see the catalogs and `marketplace update NAME` to validate a local Claude catalog or refresh a Git catalog from its source.
+
+After updating the source, run `update PLUGIN@MARKETPLACE` for Claude Code or repeat `install PLUGIN@MARKETPLACE` for Codex. Reopen the agent session for the new version. Both providers also have `remove PLUGIN@MARKETPLACE` and `marketplace remove NAME`.
+
+Only install from sources you trust. A native plugin can supply hooks or MCP servers that run inside Jail with access to the project's files and profile. Claude Code handles any install-command approval itself.
+
+### Jail command plugins
+
+A Jail command plugin adds commands to the sessions of the profiles that enable it. It is a folder with a `jail-plugin.toml` file, from an HTTPS Git repository or from your own disk. Jail ships no command plugins and keeps no list of sources.
+
+```sh
+jail plugin add https://github.com/owner/tool --ref COMMIT
+jail plugin add ~/src/tool
+jail plugin enable tool --profile work
+jail plugin list
+jail plugin show tool
+jail plugin update tool
+jail plugin disable tool --profile work
+jail plugin remove tool
+```
+
+`--path FOLDER` names a folder inside the source. `--ref` takes a full commit ID; without it Jail takes the newest commit, shows its ID and pins that. `enable` and `disable` edit the `plugins` list in `config.toml`, for the default profile unless you pass `--profile`. If Jail cannot edit the list safely, it says what to change by hand.
+
+```toml
+schema = 1
+name = "tool"
+version = "1.2"
+description = "What it does, in one line"
+
+[commands]
+tool = "bin/tool"
+
+[files]
+include = ["lib"]
+
+[requires]
+commands = ["git"]
+
+[network]
+presets = ["github"]
+hosts = ["api.example.com"]
+
+[environment]
+variables = ["OPENAI_API_KEY"]
+
+[check]
+command = ["tool", "--help"]
+```
+
+Only the manifest, the command files and what `[files]` includes are taken. Everything after `[commands]` is optional; without `[check]` there is no trial run. There are no install or build scripts, so a program that needs system packages belongs in an image. A plugin may hold 500 regular files, 5 MiB each and 20 MiB together. Links and setuid files are refused, and so are names that differ only in case. A command may not have a reserved name such as `git`, `claude` or `python`, or one that the installed image already has.
+
+`add` fetches the files, then shows the source, commit, digest, commands, files and what the profile lacks. Approval needs a terminal and covers exactly the bytes shown. After approval, Jail runs the plugin's `[check]` command in a throwaway container with no network, project, profile or sign-in, and installs nothing if it fails. `update` fetches from the same source and also shows every difference (backslashes doubled, tabs and other control characters as escapes; a file over 256 KiB or 5,000 lines is only named) and the profiles that get it. If the new version breaks any of those profiles, for example because two plugins then have one command name, nothing changes.
+
+The network hosts, presets and variables in a manifest are information. Jail never allows a host or sets a variable for a plugin. `add`, `enable` and `jail doctor` name the step for each one a profile lacks.
+
+A container mounts its profile's plugins read-only at `/opt/jail-plugins`, and `/opt/jail-plugins/bin` comes last on `PATH`. A shared container that runs with another set is replaced at the next start. If something still runs in it, that start is refused unless you pass `--restart`. Temporary runs get the plugins too. With `--image`, an image made by a Jail without plugins does not put them on `PATH`. In a temporary run the folders in the home come before the image's and the plugins', so a program placed there hides a plugin's command. A login shell, such as `jail shell`, sets its own `PATH`, so use the full path there.
+
+A profile that lists a plugin that is not installed does not start, and neither does one whose stored plugin files have changed; `jail plugin add` with the same source repairs both. A damaged set in `plugins/sets` is never replaced by itself; the error gives the commands. Each set a container has used stays in `~/.local/share/jail/plugins/sets`, since a container may still have it mounted. A killed command can leave a `.stage-*` folder in `plugins`, `plugins/store` or `plugins/sets`. With no Jail container left, you can delete `sets` (make it writable first: `chmod -R u+w`); the next start writes what it needs. `jail rollback` refuses a version that does not know the `plugins` setting. For a private GitHub repository, Jail offers to let Git use the sign-in of `gh` for that one fetch. Git follows no redirects, so use a repository's current address.
 
 [Back to Wiki Home](Home.md)

@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import hosttools
+import plugins
 
 OK, FAIL, PENDING, NA = 'ok', 'fail', 'pending', 'n/a'
 
@@ -121,6 +122,7 @@ def runtime():
         check('updates', updates),
         check('image', image),
         check('config.toml', configuration),
+        check('plugins', plugins.doctor),
         check('state roots', state_roots),
         check('relays', relays),
         check('desktop apps', desktop),

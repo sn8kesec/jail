@@ -751,7 +751,8 @@ def test_ssh_enter_starts_in_project_directory_only_with_terminal(tmp_path, monk
     policy_file = tmp_path / 'session.json'
     policy_file.write_text(json.dumps({'backend': 'codex-openai', 'workspace': '/workspace', 'project': str(project)}))
 
-    monkeypatch.setattr(cs, 'common', lambda: type('C', (), {'provider_env': staticmethod(lambda: {})})())
+    monkeypatch.setattr(cs, 'common', lambda: type('C', (), {'provider_env': staticmethod(lambda: {}),
+                                                        'with_plugins': staticmethod(lambda path: path)})())
     monkeypatch.setattr(cs, 'client', lambda: type('C', (), {'git_env': staticmethod(lambda env: {})})())
     monkeypatch.setattr(cs.pwd, 'getpwuid', lambda uid: type('P', (), {'pw_shell': '/bin/bash'})())
     monkeypatch.setenv('HOME', str(start_dir))

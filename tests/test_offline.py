@@ -286,7 +286,7 @@ def test_no_session_gets_the_proxy_variables_sshd_sets(jail, monkeypatch, tmp_pa
     for key in PROXIES:
         monkeypatch.setenv(key, 'x')
     monkeypatch.setattr(cs, 'Path', lambda p: paths.get(p) or Path(p))
-    monkeypatch.setattr(cs, 'common', lambda: SimpleNamespace(provider_env=lambda: {'MINE': '1'}))
+    monkeypatch.setattr(cs, 'common', lambda: SimpleNamespace(provider_env=lambda: {'MINE': '1'}, with_plugins=str))
     monkeypatch.setattr(cs, 'client', lambda: SimpleNamespace(git_env=lambda env: {}))
     seen = []
     monkeypatch.setattr(cs.os, 'execvp', lambda *a: seen.append(set(PROXIES) & set(os.environ)) or sys.exit(0))

@@ -33,6 +33,8 @@ The host decides which image a project runs. Its choice comes from `config.toml`
 
 A Git worktree outside the project is mounted only after you name it with [`jail worktree add`](Configuration.md#git-worktrees). What Git's files say only proposes or refuses a folder, because an agent can write them; Jail reads them without running Git. The folder passes the same checks as a project, must be linked with the project's own Git folder in both directions, and must not overlap another mount. Its identity is recorded on the host and compared again before each mount. Until `jail worktree remove`, every session of the project can write to it, on any profile.
 
+[`jail resume`](Profiles.md#continuing-a-session-in-jail) copies one Claude session that you name or pick, and only after you accept a plan. Nothing is imported automatically. The listing is read on the host, and no agent takes part. Everything in a transcript counts as untrusted text: no path it names is opened, and no word of it reaches the note that the agent gets. The copy goes to a host-only folder first, is read twice to see that nobody still writes it, and is searched for secrets there. Copies into the profile home follow no symlink and replace only files that Jail wrote and nobody changed. Jail never renames over a file there: the old one moves aside and is compared, and goes back when an agent changed it. If that name is taken again by then, both files stay and Jail names them. A failed or interrupted import is undone, by the next `jail resume` if need be. When an undo fails, its record and backups stay until a later one succeeds. `--list` and `--dry-run` undo nothing and say that an import is waiting. The read-only mount of tool results comes from the host-only folder, for that project and that profile's home.
+
 ### Custom images
 
 A [custom image](Configuration.md#custom-images) is a program that you install and trust. `jail image add` compares the files Jail runs or reads with those of the official base and refuses a changed one. This catches accidents, such as a package that replaces a CLI, and images made for another version of Jail's startup files. A base with only older CLIs is accepted with a notice. It does not make a hostile image safe. Files outside the compared paths are not checked, including the shared libraries in `/usr/lib`, which package upgrades change, and the login shell files `/etc/profile.d/*` and `/etc/bash.bashrc`, which can set variables and `PATH` in terminals. Code in those files can run in every session and read what the session can: the project, the profile home with its sign-ins, and provider keys.
@@ -41,11 +43,25 @@ The mounts, user, capabilities, resource limits and relay rules of the container
 
 A strict profile refuses a custom image each time its container starts or is used again, because the [tool denials](#what-the-tool-denials-cover) were checked with the official images' CLIs only. Sessions that are already open keep running, as with any change of a profile. If the container runs when Jail refuses it, Jail first narrows the relay to the profile's list. A project that you moved from another profile keeps that profile's network until you stop it or choose `env`.
 
+### Plugins
+
+[Native plugins](Configuration.md#claude-code-and-codex-plugins) follow the provider's installation and trust rules inside the container. Install them from sources you trust with your project files and profile.
+
+A [Jail command plugin](Configuration.md#jail-command-plugins) runs with everything its profile has in Jail: the project, sign-ins, provider variables and allowed hosts. Approving one is trusting its author with those, and approval is the only judgment made of its code. Read the files before you approve. The address of a Git source does not prove the author of a commit: GitHub also serves commits of forks under the original repository's address. If someone gave you a commit ID, check that it is on a branch or tag of that repository.
+
+Jail runs nothing from a plugin on the host. It fetches one commit over HTTPS with Git, without your Git configuration, hooks, filters, submodules, credentials or prompts, and reads the files from Git's own objects. For a local folder, Jail resolves the path once each time it reads it and shows the result; from there it follows no link, on the way to the folder or in it. The files are kept under a digest in host-only state that no container mounts writable, and Jail checks that digest again before each start. Only `config.toml` on the host enables a plugin. No file in a project can.
+
+In a container the plugin folder is read-only. Plugin commands come after the image's on `PATH`, so they do not stand in for `git` or `claude` by accident. That is no protection against the agent, which can change its own `PATH` or run a plugin in any way it likes. An installed plugin stays at the version you approved until you run `jail plugin update`.
+
+The check in a throwaway container shows that a command starts. It says nothing about what the command does with a project and a network.
+
 ## Account and credential boundaries
 
 Shared containers on the same profile mount the same host-side home directory (`~/.local/share/jail/homes/<profile>`). Every project on that profile can use its Claude Code, Codex, and GitHub sign-ins, as well as its tool settings and shell startup files. Give projects separate profiles before signing in whenever they should not share accounts. See [Profiles](Profiles.md).
 
 If you pass provider API keys (`provider_env`), custom CAs (`ca_file`) or a Claude Code managed policy (`managed_settings`), the agent can read those files inside the container. All three are mounted read-only.
+
+A session you bring in with `jail resume` can hold secrets: everything you, the model, and its tools wrote. Jail searches every copied file for known token shapes and private keys, shows how many of each kind it found, and asks before copying them. The search knows common shapes only and can miss a secret. Credential files in the scratch folder, known by name, are left out. After the copy, every project on that profile can read it, and the agent sends the conversation to the model provider as it would have on your computer. Jail copies no sign-in, settings, hook, or MCP configuration, and removes no copy by itself.
 
 For GitHub access, Claude Code's command-prefix deny rules catch common push and merge commands, but they are workflow guidance and cannot stop an agent with a broad write token from modifying repositories through other commands or API calls. Use GitHub branch protection or rulesets to enforce pull-request review, or bind the project to the [GitHub App broker](GitHub.md) for repository-scoped, short-lived tokens. Restart the project after changing a broker binding; any token already issued remains valid until it expires.
 

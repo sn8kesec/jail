@@ -291,7 +291,7 @@ def test_every_session_of_an_open_shared_container_uses_the_proxy_in_node(jail, 
     hosts.write_text('10.89.0.2 agent-proxy # agent-proxy-open\nagent-proxy-open\n\n' + ('10.89.0.2 agent-proxy-open\n' if mode == 'open' else ''))
     paths = {'/run/codex-policy/session.json': session, '/etc/hosts': hosts}
     monkeypatch.setattr(cs, 'Path', lambda p: paths.get(p) or Path(p))
-    monkeypatch.setattr(cs, 'common', lambda: SimpleNamespace(provider_env=dict))
+    monkeypatch.setattr(cs, 'common', lambda: SimpleNamespace(provider_env=dict, with_plugins=str))
     monkeypatch.setattr(cs, 'client', lambda: SimpleNamespace(git_env=lambda env: {}))
     seen = []
     monkeypatch.setattr(cs.os, 'execvp', lambda *a: seen.append(os.environ.get('NODE_USE_ENV_PROXY')) or sys.exit(0))

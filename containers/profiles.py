@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -105,6 +106,150 @@ def write_profile(root, rel, text, mode=0o600):
             raise
     finally:
         os.close(dirfd)
+
+
+@contextlib.contextmanager
+def profile_file(root, rel):
+    """The open regular file at this place in a profile home and its stat, or None when nothing is there. ValueError
+    for anything else, a symlink on the way included."""
+    path = Path(rel)
+    try:
+        dirfd = open_dir(root, path.parent)
+    except (FileNotFoundError, ValueError) as exc:
+        if isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError):
+            yield None
+            return
+        raise
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dirfd)
+    except FileNotFoundError:
+        fd = None
+    except OSError as exc:
+        raise ValueError(f'{root}/{rel} must be a regular file') from exc
+    finally:
+        os.close(dirfd)
+    if fd is None:
+        yield None
+        return
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f'{root}/{rel} must be a regular file')
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            yield stream, info
+    finally:
+        os.close(fd)
+
+
+def hash_profile(root, rel, sizes):
+    """The SHA-256 of a file in a profile home, None when nothing is there, and '' for anything but a regular file of
+    one of these sizes: a file that an agent grows meanwhile is not followed."""
+    try:
+        with profile_file(root, rel) as found:
+            if found is None:
+                return None
+            stream, info = found
+            if info.st_size not in sizes:
+                return ''
+            digest, left = hashlib.sha256(), info.st_size + 1
+            while left > 0 and (chunk := stream.read(min(left, 1 << 20))):
+                digest.update(chunk)
+                left -= len(chunk)
+            return digest.hexdigest()
+    except ValueError:
+        return ''
+
+
+def write_beside(root, rel, temp, stream, sha256, mode=0o600):
+    """Write a new file with this content and the name temp into the folder of rel in a profile home, without
+    following symlinks anywhere on the way. It is gone again when it could not be written whole."""
+    dirfd = open_dir(root, Path(rel).parent, create=True)
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=dirfd)
+        try:
+            digest = hashlib.sha256()
+            with os.fdopen(fd, 'wb') as out:
+                while chunk := stream.read(1 << 20):
+                    digest.update(chunk)
+                    out.write(chunk)
+            if digest.hexdigest() != sha256:
+                raise ValueError(f'the copy of {rel} changed before it was published')
+        except BaseException:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp, dir_fd=dirfd)
+            raise
+    finally:
+        os.close(dirfd)
+
+
+def rename_beside(root, rel, name):
+    """Move a file of a profile home to another name in its folder, which must be free. The name has to be one that
+    nothing else can know, since no rename call refuses a name that was just taken."""
+    path = Path(rel)
+    dirfd = open_dir(root, path.parent)
+    try:
+        try:
+            os.stat(name, dir_fd=dirfd, follow_symlinks=False)
+        except FileNotFoundError:
+            os.rename(path.name, name, src_dir_fd=dirfd, dst_dir_fd=dirfd)
+        else:
+            raise FileExistsError(f'{name} is there already')
+    finally:
+        os.close(dirfd)
+
+
+def link_beside(root, rel, name):
+    """Give a file with this name in the folder of rel the name of rel, which must be free, and only that name."""
+    path = Path(rel)
+    dirfd = open_dir(root, path.parent)
+    try:
+        if stat.S_ISDIR(os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_mode):
+            os.rename(name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)  # replaces an empty folder at most
+            return
+        os.link(name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
+        os.unlink(name, dir_fd=dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def in_profile(root, rel):
+    """What has this name in a profile home, as a stat, or None. A link or a file among the folders to it is an error."""
+    path = Path(rel)
+    try:
+        dirfd = open_dir(root, path.parent)
+    except (FileNotFoundError, ValueError) as exc:
+        if isinstance(exc, FileNotFoundError) or isinstance(exc.__cause__, FileNotFoundError):
+            return None
+        raise
+    try:
+        return os.stat(path.name, dir_fd=dirfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    finally:
+        os.close(dirfd)
+
+
+def remove_profile(root, rel):
+    """Remove a file of a profile home, or nothing when it is gone."""
+    path = Path(rel)
+    if not in_profile(root, rel):
+        return
+    dirfd = open_dir(root, path.parent)
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path.name, dir_fd=dirfd)
+    finally:
+        os.close(dirfd)
+
+
+def remove_empty_dir(root, rel):
+    path = Path(rel)
+    with contextlib.suppress(OSError, ValueError):
+        dirfd = open_dir(root, path.parent)
+        try:
+            os.rmdir(path.name, dir_fd=dirfd)
+        finally:
+            os.close(dirfd)
 
 
 def make_profile_dir(root, rel):

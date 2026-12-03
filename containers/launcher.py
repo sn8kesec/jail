@@ -33,6 +33,7 @@ import cli  # noqa: E402
 import config  # noqa: E402
 from engine import EngineCommandError, default_engine  # noqa: E402
 import hosttools  # noqa: E402
+import plugins  # noqa: E402
 import validate  # noqa: E402
 from install import (  # noqa: E402
     GIT_UPSTREAM_REMEDY,
@@ -1371,6 +1372,32 @@ def main():
             )
         sp.add_argument('--project', default='.')
         sp.add_argument('--connection')
+    plugins.add_parser(sub)
+    again = sub.add_parser(
+        'resume', help='continue a Claude session from this computer in Jail, after showing the plan'
+    )
+    again.add_argument(
+        'session', nargs='?', help='its ID, the start of one, or its title (default: choose from a list)'
+    )
+    again.add_argument('--project', default='.')
+    again.add_argument('--profile')
+    again.add_argument('--tool', choices=('claude', 'codex'), help='only claude in this version')
+    again.add_argument('--all', action='store_true', help='also list sessions of other folders')
+    again.add_argument('--list', action='store_true', help='list sessions and copy nothing')
+    again.add_argument('--json', action='store_true', help='--list as JSON')
+    again.add_argument('--dry-run', action='store_true', help='show the plan and stop')
+    again.add_argument('--worktree', action='append', default=[], metavar='PATH', help='also mount this worktree')
+    again.add_argument('--no-worktrees', action='store_true', help='propose no worktrees')
+    again.add_argument('--no-locks', action='store_true', help='as in jail worktree add')
+    again.add_argument('--no-scratch', action='store_true', help="leave the session's scratch files out")
+    again.add_argument('--memory', action='store_true', help='also copy the memory Claude kept of the project')
+    again.add_argument('--again', action='store_true', help='start another continuation instead of reopening one')
+    again.add_argument('--force', action='store_true', help='copy a session written in the last two minutes')
+    again.add_argument('--allow-secrets', action='store_true', help='copy possible secrets without asking')
+    again.add_argument('--restart', action='store_true', help='replace the container even if something runs in it')
+    again.add_argument('--yes', action='store_true', help='accept the plan; worktrees only as named by --worktree')
+    again.add_argument('--into', help=argparse.SUPPRESS)  # refused with the reason
+    again.add_argument('--connection')
     net = sub.add_parser('net', help="the relay's network rules for a project (allow, deny, show, blocked, log, drop)")
     net_sub = net.add_subparsers(dest='net_action', required=True)
     for name, text in (
@@ -1437,6 +1464,8 @@ def main():
     arguments = words[split + 1 :] if split < len(words) else []
     if args.action == 'net' and args.net_action == 'allow' and bool(args.target) == args.blocked:
         p.error('jail net allow takes either a preset or host, or --blocked')
+    if args.action == 'plugin' and args.plugin_action == 'native' and split < len(words):
+        p.error('jail plugin native does not take arguments after --')
     if getattr(args, 'connection', None):
         os.environ['JAIL_PODMAN_CONNECTION'] = args.connection
     hosttools.start(getattr(args, 'project', None))
@@ -1463,12 +1492,18 @@ def main():
         return doctor.run(args)
     if args.action == 'net':
         return cli.net(args, policy_command)
+    if args.action == 'plugin':
+        return plugins.command(args)
     if args.action in ('status', 'profile', 'image', 'apps', 'remote', 'connect'):
         return getattr(cli, args.action)(args)
     if args.action == 'worktree':
         import worktrees
 
         return worktrees.command(args)
+    if args.action == 'resume':
+        import resume
+
+        return resume.command(args)
     if args.action == 'github':
         return github_command(args)
     if args.action == 'link':
@@ -1605,6 +1640,15 @@ def temporary(args, stdio, arguments):
         doc['services']['agent']['managed_files'] = {target: str(path) for target, path in files.items()}
         if args.image:
             print('jail: ' + sealed.note(profile), file=sys.stderr)
+    if plugin_set := plugins.current(profile, write=not args.dry_run):
+        managed = doc['services']['agent'].setdefault('managed_files', {})
+        managed[plugins.TARGET] = str(plugins.root('sets', plugin_set))
+        if args.image:
+            print(
+                'jail: an image made by an older Jail does not put plugin commands on PATH; they are in '
+                + str(plugins.PLUGIN_BIN),
+                file=sys.stderr,
+            )
     home = doc['volumes']['home']
     if args.fresh_home:
         home['name'] = session + '-home'

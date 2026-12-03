@@ -213,6 +213,7 @@ def profile(args):
             print(f'provider file  {settings["provider_env"]}{there}')
         print(f'github app     {settings["github_app"] or "default"}')
         print(f'image          {settings["image"] or "env"} for a new project')
+        print(f'plugins        {", ".join(settings["plugins"] or ()) or "none"}')
         remote = jail_env.profile_remote(state_dir(), args.name)
         print(
             f'remote control {"on in some of its projects: " + ", ".join(remote) if remote else "off"} (per project: jail status)'

@@ -464,6 +464,21 @@ def test_a_provider_file_in_a_worktree_is_refused(world, tree):
         world.start(profile='work')
 
 
+def test_a_managed_settings_file_in_a_worktree_is_refused(world, tree):
+    policy = tree / 'managed-settings.json'
+    policy.write_text('{}')
+    path = Path.home() / '.config/jail/config.toml'
+    path.parent.mkdir(parents=True)
+    path.write_text(f'version = 1\n[profiles.work]\nmanaged_settings = "{policy}"\n[projects."{world.project}"]\nprofile = "work"\n')
+    with pytest.raises(ValueError, match='which the profile mounts'):
+        world.add(tree)
+    path.unlink()
+    world.add(tree)  # the profile gets the file later
+    path.write_text(f'version = 1\n[profiles.work]\nmanaged_settings = "{policy}"\n')
+    with pytest.raises(ValueError, match='which the profile mounts'):
+        world.start(profile='work')
+
+
 # ---- the engine's view -------------------------------------------------------------------------------
 
 def test_a_folder_the_engine_cannot_see_is_refused_before_anything_stops(world, tree):

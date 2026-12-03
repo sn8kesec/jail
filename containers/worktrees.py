@@ -304,7 +304,7 @@ def identities(mounts):
 
 
 def refuse_around(paths, files):
-    """A provider or CA file in a worktree would be a mount in a mount, and the agent could write it."""
+    """A provider, CA or managed settings file in a worktree would be a mount in a mount, and the agent could write it."""
     for path in paths:
         for source in files:
             if Path(source).exists() and overlaps(path, source):
@@ -496,7 +496,7 @@ def candidate(env, project, base, path):
     except ValueError as exc:
         raise ValueError(f'worktree {path}: {exc}') from exc
     settings = config.profile_settings(env.next_profile(project, base.parent))
-    refuse_around([path], [plain(settings[k]) for k in ('provider_env', 'ca_file') if settings[k]])
+    refuse_around([path], [plain(settings[k]) for k in ('provider_env', 'ca_file', 'managed_settings') if settings[k]])
     return {'path': str(path), 'device': identity[0], 'inode': identity[1], 'time': int(time.time())}, on
 
 

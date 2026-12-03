@@ -34,6 +34,8 @@ import acp
 import config
 import images
 import hosttools
+import plugins
+import resume
 import ssh_alias
 import worktrees
 from install import controller_dir, current_name, image_for, installed, refuse_other_target
@@ -1368,9 +1370,12 @@ def start(
     previous_sources=None,
     network_mode=None,
     strict=None,
+    plugin_set=None,
     trees=(),
+    sides=(),
 ):
     engine()
+    plugin_set = plugins.current(profile) if plugin_set is None else plugin_set
     mode = network_mode or config.network_mode(profile)
     strict = config.network_strict(profile) if strict is None else strict
     if strict and mode == 'open':
@@ -1399,7 +1404,9 @@ def start(
             previous=previous,
             mode=mode,
             strict=strict,
+            plugin_set=plugin_set,
             trees=trees,
+            sides=sides,
         )
 
 
@@ -1465,7 +1472,9 @@ def start_locked(
     previous,
     mode,
     strict=False,
+    plugin_set='',
     trees=(),
+    sides=(),
 ):
     import github_broker
     import policy as relay_policy
@@ -1546,8 +1555,12 @@ def start_locked(
         binding['chatgpt_workspace_id'] = workspace_id.lower()
     if files:
         binding['files'] = files
+    if plugin_set:
+        binding['plugins'] = plugin_set
     if trees:
         binding['worktrees'] = list(trees)
+    if sides:
+        binding['imports'] = list(sides)
     wanted = json.dumps(binding)
     info = inspect(name)
     running = info and info['State']['Running']
@@ -1713,8 +1726,10 @@ def start_locked(
             *mount(policy / 'group', '/etc/group', True),
             *[w for target, path in (sealed.files() if strict else {}).items() for w in mount(path, target, True)],
             *[w for target, f in (files or {}).items() for w in mount(f['source'], target, True, resolve_source=False)],
+            *plugins.mounts(plugin_set),
             *mount(project, workdir, resolve_source=False),
             *[w for t in trees for w in mount(t['path'], t['path'], resolve_source=False)],
+            *resume.mount_words(sides),
             '--workdir=' + workdir,
             *[w for k, v in SESSION_ENV.items() if proxy or k not in PROXY_ENV for w in ('-e', f'{k}={v}')],
             '-e',
@@ -2084,10 +2099,10 @@ def mounted_files(project, state):
         return {}
 
 
-def started_worktrees(project, state):
-    """The worktrees the project's container was last started with, from its settings."""
+def started_mounts(project, state, key):
+    """The worktrees or imported session files the project's container was last started with, from its settings."""
     try:
-        return json.loads(saved_policy_session(state, names(project)[0])).get('worktrees') or []
+        return json.loads(saved_policy_session(state, names(project)[0])).get(key) or []
     except (OSError, ValueError, AttributeError):
         return []
 
@@ -2099,6 +2114,14 @@ def started_mode(project, state):
         return binding.get('network_mode') or 'relay', bool(binding.get('network_strict'))
     except (OSError, ValueError, AttributeError):
         return 'relay', False
+
+
+def started_plugins(project, state):
+    """The plugin set the project's container was last started with, '' for none."""
+    try:
+        return json.loads(saved_policy_session(state, names(project)[0])).get('plugins') or ''
+    except (OSError, ValueError, AttributeError):
+        return ''
 
 
 def relay_strict(project, state, started):
@@ -2213,9 +2236,9 @@ def ensure(
                 f'--network {network} was asked for, but profile {profile} now sets network_mode = "{mode}"; nothing '
                 'was started. Run the command again, or add --temp'
             )
-        wanted = (hosts, workspace_id or pinned or kept, profile, mode, strict)
+        wanted = (hosts, workspace_id or pinned or kept, profile, mode, strict, plugins.current(profile))
         started, started_strict = started_mode(project, state)
-        previous = (*previous, started, relay_strict(project, state, started_strict))
+        previous = (*previous, started, relay_strict(project, state, started_strict), started_plugins(project, state))
         name, bridge = names(project)[1], names(project)[3]
         github = github_broker.check_app(project, config.github_app(profile))
         sealed.refuse_broker(profile, strict, github)
@@ -2253,20 +2276,26 @@ def ensure(
         worktrees.refuse_around([t['path'] for t in trees], [f['source'] for f in files.values()])
         for path, why in gone.items():
             say(worktrees.skipped(project, path, why))
-        started_trees = started_worktrees(project, state)
+        started_trees = started_mounts(project, state, 'worktrees')
         same_trees = trees == started_trees
         if github:
             refuse_github_token(files)
         selection = expected_home(state, tag, profile, github)
+        sides, problems = resume.mounts(project, selection['home'], trees)
+        for problem in problems:
+            say(problem)
+        started_sides = started_mounts(project, state, 'imports')
+        same_sides = sides == started_sides
         same_home = not pending and matches_home(info, record)
         same_home = same_home and all(record.get(k) == v for k, v in selection.items())
         if same_home and github:
             same_home = broker_engine_matches(record, identity, info)
         same_rest = current and wanted == previous and same_files and same_home
-        if same_rest and not restart and not same_trees and worktrees.only_gone(started_trees, trees, gone):
+        only_gone = worktrees.only_gone(started_trees, trees, gone) and all(s in started_sides for s in sides)
+        if same_rest and not restart and not (same_trees and same_sides) and only_gone:
             # What is left is no reason to refuse a session: the container is replaced once nothing runs in it.
-            same_trees = bool(active_sessions(name) or admitted_elsewhere(project, state))
-        if same_rest and same_trees and not restart:
+            same_trees = same_sides = bool(active_sessions(name) or admitted_elsewhere(project, state))
+        if same_rest and same_trees and same_sides and not restart:
             reconcile(project, state, wanted[0], wanted[2], wanted[3], strict)  # profile settings changes apply now
             admit(project, state)
             return wanted[2]
@@ -2300,7 +2329,7 @@ def ensure(
                     import network as network_rules
 
                     network_rules.refresh_policy(project)
-                reason = replacement_reason(info, wanted, previous, same_files, same_home, same_trees)
+                reason = replacement_reason(info, wanted, previous, same_files, same_home, same_trees, same_sides)
                 kept = (
                     f'. Until then it keeps the network of profile {previous[2]}'
                     if strict and previous[2] != profile
@@ -2321,7 +2350,9 @@ def ensure(
             previous_sources=previous_sources,
             network_mode=mode,
             strict=strict,
+            plugin_set=wanted[5],
             trees=trees,
+            sides=sides,
         )
         admit(project, state)
     return wanted[2]
@@ -2418,7 +2449,7 @@ def active_sessions(name):
     return sum(1 for row in rows if row[0] != '1')
 
 
-def replacement_reason(info, wanted, previous, same_files=True, same_home=True, same_trees=True):
+def replacement_reason(info, wanted, previous, same_files=True, same_home=True, same_trees=True, same_sides=True):
     if not up_to_date(info):
         return 'it runs an older Jail image or version'
     if wanted[2] != previous[2]:
@@ -2428,6 +2459,8 @@ def replacement_reason(info, wanted, previous, same_files=True, same_home=True, 
     if wanted[4] != previous[4]:
         was = ' since it started' if previous[4] == 'narrowed' else ''
         return 'network_strict was turned ' + ('on' if wanted[4] else 'off') + was
+    if wanted[5:] != previous[5:]:
+        return "the profile's plugins changed"
     if wanted[0] != previous[0]:
         return 'other extra hosts'
     if wanted[1] != previous[1]:
@@ -2438,6 +2471,8 @@ def replacement_reason(info, wanted, previous, same_files=True, same_home=True, 
         return 'the profile home or GitHub binding changed'
     if not same_trees:
         return 'other worktrees'
+    if not same_sides:
+        return 'other imported session files'
     return 'its desktop bridge stopped'
 
 
@@ -2671,7 +2706,7 @@ def signed_in(project, state):
     return (project_home(project, state, profile) / '.codex/auth.json').is_file()
 
 
-def exec_command(project, tool, arguments=(), *, container=None):
+def exec_command(project, tool, arguments=(), *, container=None, cwd=None):
     """Enter the running container directly, through ENTER; no SSH is involved in terminal use."""
     argv = {
         **{name: [*(h.command or (name,)), *arguments] for name, h in HARNESSES.items()},
@@ -2685,7 +2720,7 @@ def exec_command(project, tool, arguments=(), *, container=None):
         '-i',
         *(['-t'] if sys.stdin.isatty() else []),
         '-w',
-        opened_at(project),
+        cwd or opened_at(project),
         *[
             w
             for k in ('TERM', 'COLORTERM', 'TERM_PROGRAM')
@@ -2717,9 +2752,10 @@ def run(
     alias=None,
     moved_from=None,
     acp_stdio=None,
+    cwd=None,
 ):
     """jail TOOL: start the project's container; -i opens the tool; --apps connects the apps; --acp (acp_stdio,
-    its client's streams) runs the tool as an ACP agent."""
+    its client's streams) runs the tool as an ACP agent. cwd is a folder of the container to open the tool in."""
     validate_state_root()
     state = Path(state)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -2731,6 +2767,7 @@ def run(
     checked = {'project_identity': project_identity} if project_identity is not None else {}
     if network is not None:
         checked['network'] = network
+    opened = {'cwd': cwd} if cwd is not None else {}
     with project_lock(project):  # the start and the desktop entry together, so an apps off lands before or after
         if remote:
             refuse_offline(next_profile(project, state, profile), 'Remote Control needs one')
@@ -2782,7 +2819,7 @@ def run(
             return acp.run([*backend().command_prefix(), *words], project, opened_at(project), acp_stdio)
         return (
             backend()
-            .run(*exec_command(project, tool, arguments, container=container), capture=False, check=False)
+            .run(*exec_command(project, tool, arguments, container=container, **opened), capture=False, check=False)
             .returncode
         )
     print(guidance(project, state, offline), file=sys.stderr)
