@@ -28,6 +28,7 @@ def git(folder, *args, env=None, check=True):
 def repository(path):
     path.mkdir(parents=True)
     git(path, 'init', '-q', '-b', 'main')
+    git(path, 'config', 'maintenance.auto', 'false')  # a background run would change the folder under a test
     git(path, 'commit', '-q', '--allow-empty', '-m', 'one')
     return path
 
