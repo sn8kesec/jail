@@ -92,7 +92,7 @@ A profile with `network_strict = true`, such as one from the `sealed` template, 
 
 ### What the tool denials cover
 
-The check runs the CLIs of the image, Claude Code 2.1.332 and Codex 0.172.0, against a fake model provider. It reads which tools they offer the model. It covers terminal sessions and SSH commands in a shared container, `--temp` runs, and `--temp --fresh-home` runs.
+The check runs the CLIs of the image, Claude Code 2.1.332 and Codex 0.173.0, against a fake model provider. It reads which tools they offer the model. It covers terminal sessions and SSH commands in a shared container, `--temp` runs, and `--temp --fresh-home` runs.
 
 Claude Desktop, the ChatGPT app, T3 Code and Remote Control are not qualified for a strict profile, and neither is an image of your own (`--image`). They bring a client of their own or start the CLI through one, and nobody has checked what those do with the two files. Jail says so when you use one with a strict profile, and does not stop you. Their relay rules are the same.
 
