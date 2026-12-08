@@ -445,7 +445,12 @@ main() {
   case "$0" in
     install.sh|*/install.sh) HERE="$(cd -- "$(dirname -- "$0")" && pwd)" ;;
   esac
-  if [ -n "$HERE" ] && [ ! -e "$HERE/.git" ] && [ -x "$HERE/bin/jail" ]; then
+  if [ -n "$HERE" ] && [ ! -e "$HERE/.git" ] &&
+      { [ -e "$HERE/.archive-commit" ] || [ -e "$HERE/bin/jail" ]; }; then
+    if [ ! -f "$HERE/bin/jail" ] || [ ! -x "$HERE/bin/jail" ]; then
+      say "source archive needs an executable bin/jail; extract it again with executable permissions"
+      return 1
+    fi
     ARCHIVE_COMMIT="$(cat "$HERE/.archive-commit" 2>/dev/null || true)"
     case "$ARCHIVE_COMMIT" in
       *[!0-9a-f]*|'') say "source archive has no commit identity; install a tagged source archive"; return 1 ;;

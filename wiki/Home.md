@@ -6,7 +6,7 @@ Jail isolates AI coding agents (Claude Code and Codex) in rootless Podman contai
 
 When you open a project in Jail, the host controller starts a small set of cooperating containers for that project:
 
-1. The agent container mounts your selected project directory, its profile home (`/home/agent`), per-project T3 Code state (`/home/agent/.t3`), and tmpfs scratch space writable, plus its own read-only SSH server host key and `authorized_keys` (`/run/jail-sshd`) and session policy (`/run/codex-policy`). Its root filesystem is read-only, all Linux capabilities are dropped, and it has no direct route to the internet.
+1. The agent container mounts your selected project directory, its profile home (`/home/agent`), per-project T3 Code state (mounted at `/run/jail-t3` and linked from `/home/agent/.t3`), and tmpfs scratch space writable, plus its own read-only SSH server host key and `authorized_keys` (`/run/jail-sshd`) and session policy (`/run/codex-policy`). Its root filesystem is read-only, all Linux capabilities are dropped, and it has no direct route to the internet.
 2. The egress relay runs in a sidecar container with the project's compiled allowlist mounted read-only. Proxy-aware tools send outbound HTTPS requests to `agent-proxy:3128` via `HTTP_PROXY`/`HTTPS_PROXY`, where the relay verifies the destination host, port, resolved IP, and TLS server name. Clients that ignore proxy settings have no route off the internal network.
 3. Optional sidecars add a loopback-only SSH bridge for desktop apps (`jail claude --apps`) or a scoped GitHub App token broker (`jail github bind`).
 

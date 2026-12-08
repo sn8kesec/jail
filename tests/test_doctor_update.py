@@ -312,6 +312,16 @@ def test_update_follows_the_current_versions_own_source(jail, installed, checkou
         update(jail, '--yes')
 
 
+def test_update_of_a_pinned_archive_points_to_a_different_tag(jail, installed, monkeypatch):
+    install = jail.install
+    current = install.current_name()
+    record = install.recorded_source(current)
+    install.write_source(current, {**record, 'branch': 'HEAD', 'url': None, 'upstream_branch': None})
+    monkeypatch.setattr(jail.launcher, 'mirror_git', lambda *args, **kwargs: pytest.fail('upstream lookup'))
+    with pytest.raises(ValueError, match=f'pinned to {current}; install a different tag to update'):
+        update(jail, '--yes')
+
+
 def test_without_a_terminal_it_asks_for_yes(jail, installed, checkout, tmp_path, monkeypatch):
     _, upstream = checkout
     push_upstream_change(upstream, tmp_path)

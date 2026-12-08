@@ -1059,6 +1059,8 @@ def update(args):
         )
     if source.get('unsupported_upstream'):
         raise ValueError(GIT_UPSTREAM_REMEDY)
+    if source.get('branch') == 'HEAD' and not source.get('url'):
+        raise ValueError(f'pinned to {source["commit"][:12]}; install a different tag to update')
     if not source.get('url') or not source.get('upstream_branch'):
         raise ValueError(
             f'{source["path"]} had no upstream branch Jail can follow when it was installed (a web URL with a query '

@@ -419,8 +419,8 @@ def refuse_wider_mode(directory, engine, mode):
         where = ', '.join(sorted(c or 'one Jail could not identify' for c in others.values()))
         raise ValueError(
             f'this project was also started on another Podman connection ({where}) and may still run there, with a '
-            'relay that this start would open too. On that connection run jail stop, then retry. If nothing of it runs '
-            f'there any more, run jail stop on this connection, then remove {Path(directory) / ENGINES_NAME}'
+            'relay that this start would open too. On that connection run jail stop for this project, then retry. '
+            'If all copies of the project have stopped, run jail stop --confirm-all-engines-stopped PROJECT'
         )
 
 

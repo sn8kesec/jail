@@ -98,9 +98,9 @@ jail worktree remove /private/tmp/feature
 jail worktree unlock
 ```
 
-Run these in the project folder, or pass `--project DIR`. `add` shows the folder and asks. `list` shows what is approved and what the running container has. `--yes` approves the folder you named without asking. A worktree stays mounted for every session of the project, on any profile, until `jail worktree remove`. Temporary (`--temp`) runs do not get it.
+Run these in the project folder, or pass `--project DIR`. `add` shows the folder and asks. `list` shows what is approved and what the running container has. `--yes` approves the folder you named without asking. A shared container mounts approved worktrees for the project. Temporary (`--temp`) runs do not get them.
 
-Adding or removing a worktree changes the container at its next start. If something still runs in it, Jail refuses to replace it until you finish those sessions or pass `--restart`. A removed worktree stays in a running container until that container is replaced; `jail stop` ends it at once.
+Adding or removing a worktree changes the mounts when Jail replaces the container. If something still runs in it, Jail refuses to replace it until you finish those sessions or pass `--restart`. A removed worktree stays writable in each running shared container that mounted it until that container stops or is replaced. To revoke access now, run `jail stop /path/to/project` on each engine that still has the mount. For a named Podman connection, use `jail stop --connection NAME /path/to/project`. If you selected the engine with `CONTAINER_HOST`, use the same setting when you run `jail stop`.
 
 Jail mounts worktrees of a repository whose Git folder is `.git` in the project. Separate Git folders, bare repositories, submodules, and another repository's worktrees are refused. A path the container uses itself, such as `/tmp` on Linux, is refused too: run `git worktree move` first. The macOS path `/private/tmp` works when the Podman machine shares it, which `add` and each new container check. The check writes a small `.jail-probe-*` file in the worktree for a moment and reads it in a container, so another folder at that path is refused.
 

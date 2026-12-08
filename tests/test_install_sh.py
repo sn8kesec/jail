@@ -431,6 +431,23 @@ def test_a_folder_that_is_not_a_checkout_is_refused(box):
     assert result.returncode == 1 and "isn't a Jail checkout" in result.stderr
 
 
+@pytest.mark.parametrize('launcher_present', [True, False])
+def test_an_archive_without_an_executable_launcher_does_not_fall_back(box, launcher_present):
+    archive = box.tmp / 'archive'
+    (archive / 'bin').mkdir(parents=True)
+    (archive / '.archive-commit').write_text('a' * 40 + '\n')
+    if launcher_present:
+        launcher = archive / 'bin/jail'
+        launcher.write_text('#!/bin/sh\nexit 0\n')
+        launcher.chmod(0o644)
+
+    result, calls = box('--yes', '--prereqs-only', script=archive / 'install.sh',
+                        have=('python3', 'git', 'podman', 'newuidmap'), managers=False, explicit_dir=False)
+
+    assert result.returncode == 1 and 'source archive needs an executable bin/jail' in result.stderr
+    assert calls == []
+
+
 def test_an_unsupported_system_stops_early(box):
     result, calls = box(system='FreeBSD', managers=False)
     assert result.returncode == 1 and 'not supported' in result.stderr and calls == []
