@@ -46,7 +46,7 @@ Each `[profiles.<name>]` table accepts the following keys:
 | `github_app` | Name of a GitHub App configured with `jail github configure --app NAME`. Rebind projects if you switch Apps. |
 | `provider_env` | Path to a JSON object mapping supported provider environment variable names to string values, such as `OPENAI_API_KEY`, `XAI_API_KEY`, `GEMINI_API_KEY` or `CURSOR_API_KEY`. An earlier version refuses a file that holds a name it does not know, so remove newer names before `jail rollback`. |
 | `image` | Official image a project using this profile starts with, when the project has no saved choice: `"env"`, `"lean"` or `"dev"`. See [Workload images](#workload-images). |
-| `plugins` | List of installed [plugins](#plugins) this profile's containers get, such as `["xreview"]`. |
+| `plugins` | List of installed [plugins](#plugins) this profile's containers get, such as `["tool"]`. |
 | `ca_file` | Path to a PEM certificate authority file that Jail adds to the container's system trust bundle. |
 | `managed_settings` | Path to a JSON object of Claude Code settings that Jail mounts read-only as Claude Code's managed policy. |
 
@@ -58,7 +58,7 @@ Jail reads profile network settings when it starts or reuses a container. A chan
 
 `jail profile new NAME --provider PROVIDER` writes `provider_env` and `allow_hosts` for a [public provider](Profiles.md#choosing-a-provider). Store `provider_env`, `ca_file` and `managed_settings` outside Jail's own state directories and in a location Podman can bind-mount. Jail mounts these files read-only and applies them consistently across terminal, desktop SSH, and Remote Control sessions. A custom CA augments the system trust store without replacing it.
 
-`managed_settings` is mounted at `/etc/claude-code/managed-settings.json`, where Claude Code reads its [managed settings](https://code.claude.com/docs/en/settings#settings-files). Those settings take precedence over user and project settings, and the agent cannot change the file. Use it to pin a profile to a provider or a model allowlist, for example `availableModels` with `enforceAvailableModels`. Keep the file outside every project folder. Jail refuses overlapping writable mounts on the selected Podman connection while that policy is mounted. If the Claude account signed in on the profile belongs to an organization that sends server-managed settings, Claude Code applies those instead of this file by default. Jail checks only that the file is a strict UTF-8 JSON object; run `/status` in a session to confirm Claude Code accepted it. The same file applies to shared and temporary containers on the profile.
+`managed_settings` is mounted at `/etc/claude-code/managed-settings.json`, where Claude Code reads its [managed settings](https://code.claude.com/docs/en/settings#settings-files). Those settings take precedence over user and project settings, and the agent cannot change the file. Use it to pin a profile to a provider or a model allowlist, for example `availableModels` with `enforceAvailableModels`. Keep the file outside every project folder. Jail refuses overlapping writable mounts on the selected Podman connection while that policy is mounted. If the Claude account signed in on the profile belongs to an organization that sends server-managed settings, Claude Code applies those instead of this file by default. Jail checks only that the file is a strict UTF-8 JSON object; run `/status` in a session to confirm Claude Code accepted it. The same file applies to shared and temporary containers on the profile. Use `managed_settings` only with a non-strict profile. With `network_strict = true`, Jail also mounts its generated Claude policy at the same path, and Podman rejects the duplicate mount when the container starts.
 
 For a single temporary run, `--provider-env FILE` and `--ca-file FILE` override the profile settings. On a shared container, changing the path or contents of any of these files requires replacing the container on the next start; if a terminal, desktop app, or Remote Control session is still active, Jail refuses replacement and tells you to finish those sessions or pass `--restart`.
 
@@ -98,7 +98,7 @@ jail worktree remove /private/tmp/feature
 jail worktree unlock
 ```
 
-Run these in the project folder, or pass `--project DIR`. `add` shows the folder and asks. `list` shows what is approved and what the running container has. `--yes` approves the folder you named without asking. A worktree stays mounted for every session of the project, on any profile, until `jail worktree remove`. Temporary (`--temp`) runs do not get it.
+Run these in the project folder, or pass `--project DIR`. `add` shows the folder and asks. `list` shows what is approved and what the running container has. `--yes` approves the folder you named without asking. Sessions in a shared container can write to the worktrees it has mounted, on any profile. Temporary (`--temp`) runs do not get those mounts.
 
 Adding or removing a worktree changes the container at its next start. If something still runs in it, Jail refuses to replace it until you finish those sessions or pass `--restart`. A removed worktree stays in a running container until that container is replaced; `jail stop` ends it at once.
 

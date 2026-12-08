@@ -189,9 +189,9 @@ OpenCode Desktop and its web page can connect to an OpenCode server. Jail does n
 
 - The loopback bridge copies TCP without reading HTTP, and SSH forwards only two ports. Nothing on the host would check a password or a browser's origin.
 - OpenCode's own password and origin checks run in the container, where the agent can change them.
-- [OpenCode's API](https://opencode.ai/docs/server/) lets a server supply plugin code that the desktop app runs in its main process on the host. Its [plugin guide](https://opencode.ai/docs/plugins/) says the app loads plugins from the server it runs. The web page is also code from the container, in a browser on the host.
+- OpenCode supports [plugins](https://opencode.ai/docs/plugins/). Jail has not verified whether OpenCode Desktop executes plugins supplied by a remote server in a host process. A request observed at the server shows contact. Even proof that the app received the response would leave host execution unverified. The web page also runs code from the container in a browser on the host.
 
-To settle the third point, connect OpenCode Desktop to a stand-in server whose `/api/plugin/gui` answer writes a marker file. Any marker on the host, or any request for that path, rules the desktop app out. If neither appears, a route would still need a check on the host in front of the server. That check would require a token for each launch, the exact `Host` and `Origin`, and web pages from the host.
+This route needs a test of where server-supplied code runs before it can qualify. It also needs a host-side access check with a token for each launch, an exact `Host` and `Origin` check, and web pages served from the host.
 
 ### Antigravity, Cursor and VS Code over SSH
 
