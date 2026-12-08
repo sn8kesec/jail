@@ -50,6 +50,9 @@ def backend():
 def startup(root):
     """Digest of the files an image starts with. An image made by a Jail with other ones doesn't fit this Jail."""
     files = validate.tied(root)
+    manifest = Path(root) / 'containers/build-images.json'
+    if manifest.is_file() and (directories := json.loads(manifest.read_text()).get('runtimeDirectories')):
+        files['runtimeDirectories'] = directories
     return hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 

@@ -103,7 +103,15 @@ case "${1-}:$#" in
             printf 'Wiki is up to date.\n'
             exit 0
         fi
-        git -C "$clone" commit -m "Publish Jail wiki"
+        identity=$(gh api --hostname github.com user --jq '"\(.login):\(.id)"')
+        actor=${identity%:*}
+        actor_id=${identity##*:}
+        [ "$actor" = "${repo%/*}" ] || { echo "Sign in to GitHub as the wiki owner." >&2; exit 1; }
+        case "$actor" in ''|*[!0-9A-Za-z-]*) echo "Invalid GitHub login" >&2; exit 1 ;; esac
+        case "$actor_id" in ''|*[!0-9]*) echo "Invalid GitHub account ID" >&2; exit 1 ;; esac
+        email="$actor_id+$actor@users.noreply.github.com"
+        GIT_AUTHOR_NAME="$actor" GIT_AUTHOR_EMAIL="$email" GIT_COMMITTER_NAME="$actor" GIT_COMMITTER_EMAIL="$email" \
+            git -C "$clone" -c commit.gpgsign=false commit -m "Publish Jail wiki"
         if [ "$(public_tree)" != "$local_tree" ]; then
             printf '%s main changed during publishing.\n' "$repo" >&2
             exit 1

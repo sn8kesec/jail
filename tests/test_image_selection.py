@@ -464,11 +464,13 @@ def test_a_first_start_killed_midway_keeps_the_configured_default(world, monkeyp
 
 @pytest.fixture
 def installed(world, monkeypatch, tmp_path):
-    """This checkout as the installed controller, and an older one without images.py to roll back to."""
+    """The target shares the runtime layout but predates saved image choices."""
     launcher, images = world.jail.launcher, world.env.images
     current = {'name': images.validate.ROOT.name}
     old = world.jail.install.controller_dir() / 'old'
     (old / 'containers').mkdir(parents=True)
+    manifest = ROOT / 'containers/build-images.json'
+    (old / 'containers/build-images.json').write_text(manifest.read_text())
     monkeypatch.setattr(images, 'installed', lambda root: True)
     monkeypatch.setattr(images, 'current_name', lambda: current['name'])
     monkeypatch.setattr(launcher, 'previous_name', lambda: 'old')
@@ -787,3 +789,291 @@ def test_rollback_checks_for_saved_choices_before_it_switches(world, monkeypatch
 def test_hints_name_the_podman_connection(world, monkeypatch):
     monkeypatch.setenv('JAIL_PODMAN_CONNECTION', 'other')
     assert world.env.images.command('build', '--target', 'lean') == 'jail build --target lean --connection other'
+
+
+def test_stopped_shared_project_can_roll_back_to_old_runtime_layout(world, installed):
+    old = world.jail.install.controller_dir() / 'old'
+    (old / 'containers/build-images.json').unlink()
+    world.start()
+    record = world.env.read_home_record(world.state, world.tag)
+    assert record['container']
+    world.env.stop(world.project, world.state)
+    assert world.env.read_home_record(world.state, world.tag)['container'] is None
+    assert world.jail.launcher.rollback() == 0
+    for rel in ('.t3', '.claude/remote/run'):
+        item = Path(record['home']) / rel
+        assert item.is_dir() and not item.is_symlink()
+
+
+def test_ordinary_record_without_engine_identity_requires_full_inventory(world, installed, monkeypatch):
+    old = world.jail.install.controller_dir() / 'old'
+    (old / 'containers/build-images.json').unlink()
+    world.start()
+    record = world.env.read_home_record(world.state, world.tag)
+    world.env.stop(world.project, world.state)
+    unnamed = {**record, 'engine': None, 'connection': None}
+    (world.base / world.env.MOUNTED_HOME).write_text(json.dumps(unnamed))
+    world.env.remember_runtime_use(world.base, unnamed)
+    world.env.stop(world.project, world.state)
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped'):
+        world.jail.launcher.rollback()
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped'):
+        world.env.stop(world.project, world.state, confirm_original_engine=True)
+    assert world.env.read_home_record(world.state, world.tag)['container'] == record['container']
+    assert (world.base / world.env.runtime_use(record['container'])).exists()
+    monkeypatch.setattr(world.env, 'engine_on', lambda *args, **kw: world.env.backend())
+    world.env.confirm_stopped_connections(world.project, world.state)
+    assert world.jail.launcher.rollback() == 0
+
+
+def test_upgrade_recovers_when_a_stopped_projects_engine_changed(world, installed, monkeypatch):
+    world.start()
+    record = world.env.read_home_record(world.state, world.tag)
+    world.env.stop(world.project, world.state)
+    entry = Path(record['home']) / '.t3'
+    entry.unlink()
+    entry.mkdir()
+    mounted = world.base / world.env.MOUNTED_HOME
+    mounted.write_text(json.dumps({**record, 'engine': 'retired-engine'}))
+    world.env.stop(world.project, world.state)
+    assert json.loads(mounted.read_text())['container'] == record['container']
+
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped') as exc:
+        world.start()
+    assert str(world.project) in str(exc.value)
+    assert entry.is_dir() and not entry.is_symlink()
+    monkeypatch.setattr(world.env, 'engine_on', lambda *args, **kw: world.env.backend())
+    monkeypatch.setattr(sys, 'argv', ['jail', 'stop', '--confirm-all-engines-stopped', str(world.project)])
+    assert world.jail.launcher.main() == 0
+    world.start()
+    assert entry.is_symlink() and world.running()
+
+
+def test_downgrade_recovers_when_only_an_unidentified_relay_engine_is_saved(world, installed, monkeypatch):
+    import policy
+
+    old = world.jail.install.controller_dir() / 'old'
+    (old / 'containers/build-images.json').unlink()
+    world.start()
+    world.env.stop(world.project, world.state)
+    (world.base / world.env.MOUNTED_HOME).unlink()
+    relay_engines = world.base / 'relay' / policy.ENGINES_NAME
+    relay_engines.write_text(json.dumps({'': None}))
+    world.env.stop(world.project, world.state)
+    assert relay_engines.is_file()
+
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped') as exc:
+        world.jail.launcher.rollback()
+    assert str(world.project) in str(exc.value)
+    monkeypatch.setattr(world.env, 'engine_on', lambda *args, **kw: world.env.backend())
+    monkeypatch.setattr(sys, 'argv', ['jail', 'stop', '--confirm-all-engines-stopped', str(world.project)])
+    assert world.jail.launcher.main() == 0
+    assert not relay_engines.exists()
+    assert world.jail.launcher.rollback() == 0
+
+
+@pytest.mark.parametrize('mode', ['none', 'relay'])
+@pytest.mark.parametrize('first_stop', ['one', 'other'])
+def test_downgrade_waits_for_both_podman_connections(world, installed, monkeypatch, mode, first_stop):
+    old = world.jail.install.controller_dir() / 'old'
+    (old / 'containers/build-images.json').write_text('{}')
+    world.configure(f'[profiles.default]\nnetwork_mode = "{mode}"\n')
+    engines = {name: (set(), {}) for name in world.uris}
+
+    def select(name):
+        world.default = name
+        world.containers, world.runs = engines[name]
+        monkeypatch.setenv('JAIL_PODMAN_CONNECTION', name)
+
+    def stop(name):
+        select(name)
+        monkeypatch.setattr(sys, 'argv', ['jail', 'stop', str(world.project), '--connection', name])
+        assert world.jail.launcher.main() == 0
+
+    select('one')
+    world.start()
+    original = world.running()
+    stop('other')
+    with pytest.raises(ValueError, match='original engine'):
+        world.jail.launcher.rollback()
+    assert original
+    world.start()
+    assert len(list(world.base.glob('runtime-use-*.json'))) == 2
+    stop(first_stop)
+    with pytest.raises(ValueError, match='original engine'):
+        world.jail.launcher.rollback()
+    remaining = next(name for name in engines if name != first_stop)
+    select(remaining)
+    container = world.inspect(world.name)['Id']
+    world.start()
+    assert world.inspect(world.name)['Id'] == container
+    stop(remaining)
+    assert world.jail.launcher.rollback() == 0
+
+
+def test_pending_on_second_engine_cannot_retire_first_home(world, monkeypatch, installed):
+    (world.jail.install.controller_dir() / 'old/containers/build-images.json').write_text('{}')
+    world.start()
+    original = world.env.read_home_record(world.state, world.tag)
+    world.default = 'other'
+    world.containers, world.runs = set(), {}
+    monkeypatch.setenv('JAIL_PODMAN_CONNECTION', 'other')
+    with monkeypatch.context() as failing:
+        def interrupted(*args, **kwargs):
+            raise OSError('interrupted second start')
+        failing.setattr(world.env, 'prepare_accounts', interrupted)
+        with pytest.raises(OSError, match='interrupted second start'):
+            world.start()
+    assert world.env.read_home_record(world.state, world.tag) == original
+    assert not (world.base / world.env.PENDING_HOME).exists()
+    with pytest.raises(ValueError, match='original engine'):
+        world.jail.launcher.rollback()
+
+
+def test_offline_stop_keeps_interrupted_start_and_mounted_home(world, monkeypatch):
+    world.start()
+    original = world.env.read_home_record(world.state, world.tag)
+    pending = world.base / world.env.PENDING_HOME
+    pending.write_text(json.dumps({**original, 'attempt': 'interrupted'}))
+    world.containers.clear()
+    docker = world.docker
+    def offline(*args, **kwargs):
+        if args[:1] == ('network',):
+            return subprocess.CompletedProcess(args, 125, '', 'offline')
+        return docker(*args, **kwargs)
+    monkeypatch.setattr(world.env, 'docker', offline)
+    monkeypatch.setattr(world.env, 'engine_offline', lambda: True)
+    with pytest.raises(ValueError, match='must be reachable'):
+        world.env.stop(world.project, world.state, confirm_original_engine=True)
+    assert pending.exists()
+    assert world.env.read_home_record(world.state, world.tag) == original
+
+
+def test_failed_rollback_restores_both_links_and_image_tag(world, installed, monkeypatch):
+    old = world.jail.install.controller_dir() / 'old'
+    (old / 'containers/build-images.json').write_text('{}')
+    world.start()
+    record = world.env.read_home_record(world.state, world.tag)
+    world.env.stop(world.project, world.state)
+    world.tags['localhost/jail:env'] = DEV
+
+    def fail():
+        raise OSError('cannot activate')
+    monkeypatch.setattr(world.jail.launcher, 'rollback_controller', fail)
+    with pytest.raises(OSError, match='cannot activate'):
+        world.jail.launcher.rollback()
+    assert world.tags['localhost/jail:env'] == DEV
+    assert (Path(record['home']) / '.t3').readlink() == Path('/run/jail-t3')
+    assert (Path(record['home']) / '.claude/remote/run').readlink() == Path('/run/jail-desktop')
+
+
+def test_recover_legacy_offline_project_requires_every_connection(world, installed, monkeypatch):
+    (world.jail.install.controller_dir() / 'old/containers/build-images.json').write_text('{}')
+    world.start()
+    original = world.env.read_home_record(world.state, world.tag)
+    world.env.stop(world.project, world.state)
+    legacy = {key: value for key, value in original.items() if key != 'all_uses_tracked'}
+    legacy.update(engine=None, connection=None)
+    (world.base / world.env.MOUNTED_HOME).write_text(json.dumps({**legacy, 'container': None}))
+    world.env.remember_runtime_use(world.base, legacy)
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped'):
+        world.jail.launcher.rollback()
+    monkeypatch.setattr(world.env, 'engine_on', lambda connection, **kw: connection or 'local')
+    busy = {'other'}
+    monkeypatch.setattr(world.env, 'running_containers', lambda eng, name=None: ['old-container']
+                        if eng in busy and name == world.name else [])
+    monkeypatch.setattr(sys, 'argv', ['jail', 'stop', str(world.project), '--confirm-all-engines-stopped'])
+    with pytest.raises(ValueError, match='still runs on other'):
+        world.jail.launcher.main()
+    assert list(world.base.glob('runtime-use-*.json'))
+    before = {path: path.read_bytes() for path in world.base.glob('runtime-use-*.json')}
+    busy.clear()
+    with monkeypatch.context() as unreachable:
+        def inspect_engine(engine, name=None):
+            if engine == 'other':
+                raise ValueError('connection unavailable')
+            return []
+        unreachable.setattr(world.env, 'running_containers', inspect_engine)
+        with pytest.raises(ValueError, match='connection unavailable'):
+            world.jail.launcher.main()
+    assert before == {path: path.read_bytes() for path in before}
+    assert world.jail.launcher.main() == 0
+    assert not list(world.base.glob('runtime-use-*.json'))
+    assert world.jail.launcher.rollback() == 0
+
+
+@pytest.mark.skipif(sys.platform != 'darwin', reason='macOS looks up legacy path spellings')
+def test_plain_stop_works_when_another_project_record_is_damaged(world, monkeypatch):
+    world.start()
+    import paths
+    policy = paths.data_dir() / 'policy'
+    policy.mkdir(exist_ok=True, parents=True)
+    (policy / '0000000000000000.json').write_text('damaged')
+    with pytest.raises(ValueError, match='Cannot read project identity'):
+        paths.project_state_key(world.project)
+    monkeypatch.setattr(sys, 'argv', ['jail', 'stop', str(world.project)])
+    with pytest.raises(ValueError, match='Could not verify all project identities'):
+        world.jail.launcher.main()
+    assert not world.containers
+
+
+def test_last_legacy_identity_is_damaged(world, monkeypatch, capsys):
+    import hashlib
+    import paths
+
+    alt = world.project.with_name(world.project.name.swapcase())
+    if not alt.is_dir() or not alt.samefile(world.project) or alt == world.project:
+        pytest.skip('test requires case-insensitive spelling')
+    key = hashlib.sha256(str(alt).encode()).hexdigest()[:16]
+    assert key != paths.project_state_key(world.project)
+    file = paths.data_dir() / 'policy' / (key + '.json')
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps({'project': str(alt), 'allow': [], 'deny': []}))
+    world.tag, world.name, world.relay, world.bridge, world.network = world.env.names(world.project)
+    world.configure('[profiles.default]\nnetwork_mode = "none"\n')
+    world.start()
+    container = world.env.names(world.project)[1]
+    assert key in container and container in world.containers
+    file.write_text('{')
+    # Model an older controller with only its policy record left to identify the project.
+    relay_id = paths.data_dir() / 'env-projects' / key / 'relay' / 'project'
+    relay_id.unlink(missing_ok=True)
+    capsys.readouterr()
+    monkeypatch.setattr(sys, 'argv', ['jail', 'stop', str(world.project)])
+    with pytest.raises(ValueError, match=key):
+        world.jail.launcher.main()
+    assert container in world.containers
+    assert '"stopped"' not in capsys.readouterr().out
+
+
+def test_temporary_inventory_with_null_connections(world, monkeypatch):
+    folder = world.env.data_dir() / 'sessions' / 'jail-temp-probe'
+    folder.mkdir(parents=True)
+    (folder / 'project').write_text(str(world.project))
+    rec = folder / 'engines.json'
+    rec.write_text('{"engine":"saved"}')
+    calls = []
+
+    class Engine:
+        def run(self, *args):
+            assert args == ('system', 'connection', 'list', '--format', 'json')
+            return subprocess.CompletedProcess(args, 0, stdout='null')
+
+    backend = Engine()
+    monkeypatch.setattr(world.env, 'backend', lambda: backend)
+    monkeypatch.setattr(world.env.platform, 'system', lambda: 'Linux')
+    monkeypatch.setattr(world.env, 'engine_on', lambda connection, local=False: 'local' if local else 'default')
+    busy = {'jail-temp-probe-relay'}
+
+    def inventory(engine, name):
+        calls.append((engine, name))
+        return ['running'] if name in busy and engine == 'local' else []
+
+    monkeypatch.setattr(world.env, 'running_containers', inventory)
+    with pytest.raises(ValueError, match='still runs on local rootless engine'):
+        world.env.confirm_stopped_connections(world.project, world.state)
+    assert rec.is_file()
+    busy.clear()
+    world.env.confirm_stopped_connections(world.project, world.state)
+    assert ('default', 'jail-temp-probe') in calls and ('local', 'jail-temp-probe-relay') in calls
+    assert not rec.exists()

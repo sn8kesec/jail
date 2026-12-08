@@ -40,6 +40,11 @@ deadline = time.monotonic() + want.get('seconds', 240)
 def limit(seconds):
     return max(0.1, min(seconds, deadline - time.monotonic()))
 problems = [f'{p} is missing' for p in want['files'] if not os.path.exists(p)]
+for path in want.get('directories', []):
+    if not os.path.isdir(path) or os.path.realpath(path) != path:
+        problems.append(f'{path} must be a real image directory')
+    elif os.stat(path).st_uid != 0 or os.stat(path).st_mode & 0o022:
+        problems.append(f'{path} must be owned by root and writable only by root')
 for name, digest in want['hashes'].items():
     path = os.path.join(want.get('root', '/opt/agent-environment'), name)
     if not os.path.isfile(path) or hashlib.sha256(open(path, 'rb').read()).hexdigest() != digest:
@@ -150,6 +155,7 @@ def image(tag, kind, root):
     variant = images['variants'][kind] if 'variants' in images else BEFORE_VARIANTS
     want = {
         'files': NEEDS,
+        'directories': images.get('runtimeDirectories', []),
         'harnesses': variant['harnesses'],
         'tools': variant['tools'],
         'modules': variant['modules'],

@@ -37,6 +37,7 @@ from paths import (
     overlaps,
     plain,
     printable,
+    same_project,
     state_path_symlink,
 )
 from podman import connection_args
@@ -366,7 +367,12 @@ def settle(home, rel, aside, jails, report):
 
 def find_record(session, project, home):
     for record, _ in records():
-        if record and (record['session'], record['project'], record['home']) == (session, str(project), str(home)):
+        if (
+            record
+            and record['session'] == session
+            and record['home'] == str(home)
+            and same_project(record['project'], project)
+        ):
             return record
     return None
 
@@ -411,7 +417,7 @@ def mounts(project, home, trees):
         if problem:
             problems.append(f'{problem}; its files are not mounted')
             continue
-        if (record['project'], record['home']) != (str(project), str(home)):
+        if record['home'] != str(home) or not same_project(record['project'], project):
             continue
         try:
             side = record['plan']['side'] if record['plan'] and record['id'] == _OWNER.get() else record['side']
@@ -843,10 +849,18 @@ def linked_folders(project):
 def root_of(session, project, trees):
     """The project or worktree folder a session on this computer ran in, or None."""
     for root in (project, *(w['path'] for w in trees)):
-        if session.cwd and Path(session.cwd).is_relative_to(root):
-            return root
-        if not session.cwd and session.folder == sessions.folder_name(root):
-            return root
+        if session.cwd:
+            cwd = Path(session.cwd)
+            if '..' in cwd.parts or not cwd.is_relative_to(root):
+                continue
+        elif session.folder != sessions.folder_name(root):
+            continue
+        if root != project:
+            try:
+                worktrees.linked(project, root)
+            except (OSError, ValueError):
+                continue
+        return root
     return None
 
 
@@ -860,7 +874,7 @@ def listing(env, project, home, args):
             env.say(problem)
         elif record['home'] == str(home):
             ours |= {record['session'], *(c['id'] for c in record['continuations'])}
-            if record['project'] == str(project):
+            if same_project(record['project'], project):
                 by_session[record['session']] = record
     for session in sessions.host_sessions():
         root = root_of(session, project, trees)
@@ -872,8 +886,8 @@ def listing(env, project, home, args):
     for record in by_session.values():  # the session on this computer is gone; what is in Jail is not
         rows += continuations(record, home, '')
     for session in sessions.home_sessions(home):
-        inside = [opened, *(str(w['path']) for w in trees)]
-        here = session.cwd and any(Path(session.cwd).is_relative_to(i) for i in inside)
+        cwd = Path(session.cwd) if session.cwd else None
+        here = cwd and '..' not in cwd.parts and (cwd.is_relative_to(opened) or root_of(session, project, trees))
         if session.id not in ours and here and sessions.folder_name(session.cwd) == session.folder:
             rows.append({'kind': 'home', 'session': session, 'root': None, 'record': None})
     return sorted(rows, key=lambda r: r['session'].modified, reverse=True)
@@ -1215,6 +1229,8 @@ def take(target, row):
         try:
             staged, trees, plan = review(target, row, record)
             accept(target, session, record, staged, trees, plan)
+            if root_of(session, target.project, linked_folders(target.project)) != row['root']:
+                raise ValueError('The session no longer belongs to the selected project or worktree')
             prepare(target, record, staged, plan, trees)
         finally:
             if not unfinished(record['id']):
@@ -1225,6 +1241,8 @@ def take(target, row):
 def review(target, row, record):
     """Read everything and show the plan."""
     session = row['session']
+    if root_of(session, target.project, linked_folders(target.project)) != row['root']:
+        raise ValueError('The session no longer belongs to the selected project or worktree')
     staged = stage(session, target.project, record, target.args)
     trees = propose(target, session, row['root'], staged)
     plan = compose(target, session, record, staged, trees)
@@ -1571,9 +1589,24 @@ def keep_side(record, staged):
     if not (side := plan['side']):
         return
     now = record['side']
-    if now and (now['digest'], now['target']) == (side['digest'], side['target']) and Path(now['source']).is_dir():
-        plan['side'] = dict(now)
-        return
+    if now and (now['digest'], now['target']) == (side['digest'], side['target']):
+        path = Path(now['source'])
+        if path.parent != store() / 'side':
+            raise ValueError('The saved session files have an unexpected location')
+        if path.is_dir():
+            try:
+                files, omitted = read_folder(path, None, (len(PARTS) * SIDE[0], len(PARTS) * SIDE[1]))
+            except Over:
+                raise ValueError('The saved session files exceed the import limits') from None
+            expected = {
+                f['kind'].removeprefix('session/') + '/' + f['rel']: (f['sha256'], f['size'])
+                for f in staged.files
+                if f['kind'].startswith('session/')
+            }
+            if omitted or {rel: (sha, size) for rel, (sha, size, _) in files.items()} != expected:
+                raise ValueError('The saved session files changed; restore their original contents before reuse')
+            plan['side'] = dict(now)
+            return
     kept = side_dir(record['id'], plan['revision'])
     side['source'] = str(kept)
     shutil.rmtree(kept, ignore_errors=True)

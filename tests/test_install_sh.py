@@ -159,7 +159,7 @@ def box(tmp_path):
 
     def run(*args, system='Linux', distro='debian', have=(), subids=True, apparmor=0, managers=True, container=0,
             others='', missing=(), answer=None, curl=None,
-            machine='x86_64', script=None, extra_env=None, uid=1001, edit=None):
+            machine='x86_64', script=None, extra_env=None, uid=1001, edit=None, explicit_dir=True):
         (bin_dir / 'id').write_text(f'#!/bin/sh\n[ "$*" != -u ] || {{ echo {uid}; exit; }}\nexec {_REAL_ID} "$@"\n')
         (bin_dir / 'id').chmod(0o755)
         for name in have:
@@ -192,10 +192,11 @@ def box(tmp_path):
         # A copy outside any checkout, as when it's downloaded (a copy in a checkout would use that checkout).
         script = render(script or tmp_path / 'download/install.sh', system=system, machine=machine,
                         container=container, edit=edit)
+        flags = ['--dir', str(tmp_path / 'home/jail'), *args] if explicit_dir else list(args)
         if answer is not None:
-            result = piped_with_terminal(script, ['--dir', str(tmp_path / 'home/jail'), *args], env, answer)
+            result = piped_with_terminal(script, flags, env, answer)
         else:
-            result = subprocess.run(['/bin/sh', str(script), '--dir', str(tmp_path / 'home/jail'), *args],
+            result = subprocess.run(['/bin/sh', str(script), *flags],
                                     capture_output=True, text=True, env=env, timeout=60, start_new_session=True)
         calls = log.read_text().splitlines() if log.exists() else []
         return result, calls
@@ -241,6 +242,28 @@ def test_ubuntu_gets_python_from_its_packages_and_can_lift_the_apparmor_block(bo
     assert not setting.exists() and (box.tmp / 'userns').read_text() == '1\n'
 
 
+@pytest.mark.parametrize('live', [0, 1])
+def test_apparmor_pending_configuration_is_published_only_after_the_live_change(box, live):
+    setting = box.tmp / '60-jail-userns.conf'
+    pending = setting.with_suffix('.conf.pending')
+    contents = '# Managed by Jail bootstrap\nkernel.apparmor_restrict_unprivileged_userns=0\n'
+    pending.write_text(contents)
+    result, _ = box('--yes', '--prereqs-only', '--lift-apparmor-userns', distro='ubuntu', apparmor=live)
+    assert result.returncode == 0, result.stderr
+    assert (box.tmp / 'userns').read_text() == '0\n'
+    assert setting.read_text() == contents and not pending.exists()
+
+
+def test_apparmor_lift_finishes_an_interrupted_managed_change(box):
+    setting = box.tmp / '60-jail-userns.conf'
+    contents = '# Managed by Jail bootstrap\nkernel.apparmor_restrict_unprivileged_userns=0\n'
+    setting.write_text(contents)
+    result, _ = box('--yes', '--prereqs-only', '--lift-apparmor-userns', distro='ubuntu', apparmor=1)
+    assert result.returncode == 0, result.stderr
+    assert (box.tmp / 'userns').read_text() == '0\n'
+    assert setting.read_text() == contents
+
+
 @pytest.mark.parametrize('symlink', [False, True])
 def test_apparmor_leaves_existing_configuration_and_runtime_untouched(box, symlink):
     setting = box.tmp / '60-jail-userns.conf'
@@ -269,7 +292,7 @@ def test_apparmor_undo_refuses_a_binary_edited_jail_file(box):
 def test_apparmor_lift_cleans_up_when_a_write_fails(box, failed_write):
     def fail_write(text):
         if failed_write == 'staging':
-            original = r'      printf "%s\n%s\n" "$marker" "$config" > "$staged" || fail "could not write $file"'
+            original = r'        printf "%s\n%s\n" "$marker" "$config" > "$staged" || fail "could not write $file"'
             partial = r'      { printf "%s\n" "$marker" > "$staged"; false; } || fail "could not write $file"'
             return replace_once(text, rf'^{re.escape(original)}$', partial)
         original = r'      if ! printf "0\n" > "$setting"; then'
@@ -408,6 +431,23 @@ def test_a_folder_that_is_not_a_checkout_is_refused(box):
     assert result.returncode == 1 and "isn't a Jail checkout" in result.stderr
 
 
+@pytest.mark.parametrize('launcher_present', [True, False])
+def test_an_archive_without_an_executable_launcher_does_not_fall_back(box, launcher_present):
+    archive = box.tmp / 'archive'
+    (archive / 'bin').mkdir(parents=True)
+    (archive / '.archive-commit').write_text('a' * 40 + '\n')
+    if launcher_present:
+        launcher = archive / 'bin/jail'
+        launcher.write_text('#!/bin/sh\nexit 0\n')
+        launcher.chmod(0o644)
+
+    result, calls = box('--yes', '--prereqs-only', script=archive / 'install.sh',
+                        have=('python3', 'git', 'podman', 'newuidmap'), managers=False, explicit_dir=False)
+
+    assert result.returncode == 1 and 'source archive needs an executable bin/jail' in result.stderr
+    assert calls == []
+
+
 def test_an_unsupported_system_stops_early(box):
     result, calls = box(system='FreeBSD', managers=False)
     assert result.returncode == 1 and 'not supported' in result.stderr and calls == []
@@ -439,6 +479,25 @@ def test_the_whole_run_ends_with_setup_and_doctor(box):
     result, calls = box('--yes', distro='debian', have=('python3', 'git', 'podman', 'newuidmap'), managers=False)
     assert result.returncode == 0, result.stderr
     assert calls == [f'checkout-jail setup --from {checkout}', 'installed-jail doctor'] and 'done.' in result.stderr
+
+
+@pytest.mark.parametrize('prereqs', [True, False])
+def test_bootstrap_uses_installed_migration_for_an_older_checkout(box, prereqs):
+    checkout = box.tmp / 'home/jail'
+    (checkout / '.git').mkdir(parents=True)
+    (checkout / 'bin').mkdir()
+    (checkout / 'bin/jail').write_text('#!/bin/sh\nexit 88\n')
+    (checkout / 'bin/jail').chmod(0o755)
+    current = install_doctor_stub(box) / 'current'
+    (current / 'containers').mkdir()
+    (current / 'containers/profile-downgrade-layout').write_text('1')
+    result, calls = box('--prereqs-only' if prereqs else '--yes', distro='debian',
+                        have=('python3', 'git', 'podman', 'newuidmap'), managers=False)
+    assert result.returncode == 0, result.stderr
+    if prereqs:
+        assert f'{current.resolve()}/bin/jail setup --from {checkout}' in result.stderr and not calls
+    else:
+        assert calls == [f'installed-jail setup --from {checkout}', 'installed-jail doctor']
 
 
 @pytest.mark.parametrize('asks', ["'--no-prompt'", '"--no-prompt"', '', "'--no-prompt-later'", "# not '--no-prompt' yet"])
@@ -510,8 +569,10 @@ def test_run_from_a_checkout_uses_that_checkout(box, tmp_path, git):
         (checkout / '.git').mkdir()
     else:
         (checkout / '.git').write_text('gitdir: /elsewhere/jail/.git/worktrees/checkout\n')
-    result, _ = box('--dry-run', script=checkout / 'install.sh')
+    result, _ = box('--dry-run', script=checkout / 'install.sh', explicit_dir=False)
     assert f'using this checkout: {checkout}' in result.stderr, result.stderr
+    result, _ = box('--dry-run', script=checkout / 'install.sh')
+    assert result.returncode == 0 and 'Download Jail into' in result.stderr
 
 
 def test_inside_a_container_the_hosts_apparmor_setting_is_left_alone(box):
