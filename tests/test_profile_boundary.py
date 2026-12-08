@@ -130,6 +130,26 @@ def test_runtime_migration_checks_relay_engines_without_matching_home_records(
     assert (home / '.t3').is_dir()
 
 
+def test_unrelated_relay_records_do_not_block_broker_home_migration(env, tmp_path, monkeypatch):
+    import policy
+
+    state = tmp_path / 'env-projects'
+    project = tmp_path / 'project'
+    tag = env.names(project)[0]
+    home = env.home_dir(state, broker=(tag, 'a' * 64))
+    (home / '.t3').mkdir(parents=True)
+    monkeypatch.setattr(env, 'running_containers', lambda _: [])
+    for candidate in (tmp_path / 'unrelated', project):
+        relay = state / env.names(candidate)[0] / 'relay'
+        relay.mkdir(parents=True)
+        (relay / 'project').write_text(str(candidate) + '\n')
+        (relay / policy.ENGINES_NAME).write_text(json.dumps({'relay-engine': 'remote'}))
+        if candidate != project:
+            env.check_runtime_mount_migration(state, home)
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped'):
+        env.check_runtime_mount_migration(state, home)
+
+
 @pytest.mark.parametrize('broker', [False, True])
 def test_downgrade_gives_recovery_command_for_the_record_type(env, tmp_path, broker):
     import profiles
@@ -157,6 +177,40 @@ def test_downgrade_gives_recovery_command_for_the_record_type(env, tmp_path, bro
     other_option = '--confirm-all-engines-stopped' if broker else '--confirm-original-engine'
     assert f'{option} {project}' in str(error.value)
     assert other_option not in str(error.value)
+
+
+@pytest.mark.parametrize('downgrade', [False, True])
+def test_profile_migration_reports_pending_broker_before_ordinary_legacy_recovery(
+    env, home, tmp_path, monkeypatch, downgrade
+):
+    import profiles
+
+    state = tmp_path / 'env-projects'
+    project = tmp_path / 'project'
+    tag = env.names(project)[0]
+    base = state / tag
+    base.mkdir(parents=True)
+    grant = 'a' * 64
+    monkeypatch.setattr(env, 'running_containers', lambda _: [])
+    (base / env.MOUNTED_HOME).write_text(json.dumps({'profile': 'default', 'home': str(home), 'project': str(project)}))
+    (base / env.PENDING_HOME).write_text(json.dumps({
+        'profile': 'default',
+        'home': str(env.home_dir(state, broker=(tag, grant))),
+        'project': str(project),
+        'grant': grant,
+        'binding': 'broker-binding',
+        'connection': 'other',
+    }))
+
+    with pytest.raises(ValueError, match='GitHub broker') as exc:
+        if downgrade:
+            profiles.profile_runtime_link(home, '.t3', '/run/jail-t3')
+            profiles.runtime_links_to_restore(state, tmp_path / 'old')
+        else:
+            (home / '.t3').mkdir()
+            env.check_runtime_mount_migration(state, home)
+    assert f'--confirm-original-engine {project}' in str(exc.value)
+    assert '--confirm-all-engines-stopped' not in str(exc.value)
 
 
 def test_planted_remote_symlink_cannot_redirect_directory_creation(env, home, tmp_path):

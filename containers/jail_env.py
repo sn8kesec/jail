@@ -495,12 +495,25 @@ def runtime_record_project(path, record):
         return Path(project)
     marker = path.parent / 'relay/project'
     if marker.is_file() and not state_path_symlink(marker):
-        project = marker.read_text().rstrip('\n')
-        if project and names(Path(project))[0] == path.parent.name:
-            return Path(project)
+        with contextlib.suppress(ValueError, OSError):
+            project = marker.read_text().rstrip('\n')
+            if project and names(Path(project))[0] == path.parent.name:
+                return Path(project)
     with contextlib.suppress(ValueError, OSError):
         return saved_entry(path.parent / 'client_config')[1]
     return None
+
+
+def runtime_stop_hint(record, project):
+    target = str(project or 'PROJECT')
+    options = ['--connection', record['connection']] if record.get('connection') else []
+    stop = shlex.join(['jail', 'stop', *options, target])
+    hint = f'Run {printable(stop)} on the original engine. '
+    if record.get('binding'):
+        confirm = shlex.join(['jail', 'stop', *options, '--confirm-original-engine', target])
+        return hint + f'If the engine address changed and the broker project is stopped, run {printable(confirm)}.'
+    confirm = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', target])
+    return hint + f'If Jail cannot verify the original engine, stop every copy and run {printable(confirm)}.'
 
 
 def check_runtime_mount_migration(state, home):
@@ -518,8 +531,13 @@ def check_runtime_mount_migration(state, home):
 
     def stop_every_copy(path, record):
         project = runtime_record_project(path, record)
-        command = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
         where = f'project {project}' if project else f'the project with state key {path.parent.name}'
+        pending = read_home_record(state, path.parent.name, PENDING_HOME)
+        if pending and pending.get('binding'):
+            raise ValueError(
+                f'Cannot migrate {home} until the pending GitHub broker stops. {runtime_stop_hint(pending, project)}'
+            )
+        command = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
         raise ValueError(
             f'Stop {printable(where)} on every engine, then run {printable(command)} before migrating {home}'
         )
@@ -548,16 +566,15 @@ def check_runtime_mount_migration(state, home):
                 continue
             project = runtime_record_project(path, record)
             where = f'project {project}' if project else f'the project with state key {tag}'
-            options = ['--connection', record['connection']] if record.get('connection') else []
-            command = shlex.join(['jail', 'stop', *options, str(project or 'PROJECT')])
-            raise ValueError(
-                f'Stop {printable(where)} with {printable(command)} on its original engine before migrating {home}'
-            )
+            raise ValueError(f'Stop {printable(where)} before migrating {home}. {runtime_stop_hint(record, project)}')
 
     # Some earlier controllers recorded relay engines without recording the profile homes they mounted.
     for relay in sorted(state.glob('*/relay')):
-        if policy.relay_engines(relay).keys() - home_engines.get(relay.parent.name, set()):
-            stop_every_copy(relay.parent / MOUNTED_HOME, {})
+        tag = relay.parent.name
+        if broker_home and tag != home.parent.name:
+            continue
+        if policy.relay_engines(relay).keys() - home_engines.get(tag, set()):
+            stop_every_copy(relay.parent / MOUNTED_HOME, read_home_record(state, tag) or {})
 
 
 def next_profile(project, state, profile=None):

@@ -36,7 +36,7 @@ Useful installer flags:
 | `--yes` | Run every step without asking, and keep the `standard` rules without the template question. AppArmor changes still need their own flag. |
 | `--dry-run` | Print every command the installer would run without making changes. |
 | `--prereqs-only` | Install prerequisites and clone Jail if needed, then stop before running `jail setup`. |
-| `--dir PATH` | Choose where to clone when running `install.sh` outside an existing Jail checkout. |
+| `--dir PATH` | Choose the checkout to use or the path where Jail should clone it. |
 | `--repo URL` | Override the repository URL when cloning from outside a checkout. |
 | `--lift-apparmor-userns` | Opt in to the host-wide AppArmor user-namespace setting required by Codex on Ubuntu 24.04. |
 | `--undo-apparmor-userns` | Remove the AppArmor sysctl file written by Jail and restore the runtime restriction. |

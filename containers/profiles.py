@@ -349,30 +349,23 @@ def runtime_links_to_restore(state, target):
                 continue
             if not record.get('container') and pattern == jail_env.MOUNTED_HOME:
                 continue
-            options = ['--connection', record['connection']] if record.get('connection') else []
-            command = shlex.join(['jail', 'stop', *options, project])
-            if binding:
-                confirm = shlex.join(['jail', 'stop', *options, '--confirm-original-engine', project])
-                raise ValueError(
-                    f'Stop the GitHub broker project on its original engine with {printable(command)} before '
-                    f'downgrading. If the engine address changed and the project is stopped, run {printable(confirm)}.'
-                )
-            raise ValueError(
-                f'Stop the shared project on its original engine with {printable(command)} before downgrading. '
-                f'If that engine can no longer be verified, stop every copy and run {printable(confirm_all)}.'
-            )
-        if legacy:
-            raise ValueError(
-                'Earlier Jail versions could omit an engine. Stop these projects on all connections, '
-                'including unnamed or retired connections, then run:\n' + '\n'.join(legacy)
-            )
+            where = 'GitHub broker project' if binding else 'shared project'
+            raise ValueError(f'Stop the {where} before downgrading. {jail_env.runtime_stop_hint(record, project)}')
+    if legacy:
+        raise ValueError(
+            'Earlier Jail versions could omit an engine. Stop these projects on all connections, '
+            'including unnamed or retired connections, then run:\n' + '\n'.join(legacy)
+        )
     # Older controllers kept no per-container record, but did record the engines using each relay.
     import policy
 
     for directory in sorted(state.glob('*/relay')):
         if policy.relay_engines(directory):
+            project = jail_env.runtime_record_project(directory.parent / jail_env.MOUNTED_HOME, {})
+            confirm = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
             raise ValueError(
-                f'Stop the project on the relay engines listed in {directory / policy.ENGINES_NAME} before downgrading.'
+                f'Stop the project on the relay engines listed in {directory / policy.ENGINES_NAME}. '
+                f'Then run {printable(confirm)} before downgrading.'
             )
     if jail_env.running_containers(jail_env.backend()):
         raise ValueError('Stop running Jail containers before rolling back their profile directories')

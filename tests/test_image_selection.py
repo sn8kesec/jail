@@ -826,6 +826,52 @@ def test_ordinary_record_without_engine_identity_requires_full_inventory(world, 
     assert world.jail.launcher.rollback() == 0
 
 
+def test_upgrade_recovers_when_a_stopped_projects_engine_changed(world, installed, monkeypatch):
+    world.start()
+    record = world.env.read_home_record(world.state, world.tag)
+    world.env.stop(world.project, world.state)
+    entry = Path(record['home']) / '.t3'
+    entry.unlink()
+    entry.mkdir()
+    mounted = world.base / world.env.MOUNTED_HOME
+    mounted.write_text(json.dumps({**record, 'engine': 'retired-engine'}))
+    world.env.stop(world.project, world.state)
+    assert json.loads(mounted.read_text())['container'] == record['container']
+
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped') as exc:
+        world.start()
+    assert str(world.project) in str(exc.value)
+    assert entry.is_dir() and not entry.is_symlink()
+    monkeypatch.setattr(world.env, 'engine_on', lambda *args, **kw: world.env.backend())
+    monkeypatch.setattr(sys, 'argv', ['jail', 'stop', '--confirm-all-engines-stopped', str(world.project)])
+    assert world.jail.launcher.main() == 0
+    world.start()
+    assert entry.is_symlink() and world.running()
+
+
+def test_downgrade_recovers_when_only_an_unidentified_relay_engine_is_saved(world, installed, monkeypatch):
+    import policy
+
+    old = world.jail.install.controller_dir() / 'old'
+    (old / 'containers/build-images.json').unlink()
+    world.start()
+    world.env.stop(world.project, world.state)
+    (world.base / world.env.MOUNTED_HOME).unlink()
+    relay_engines = world.base / 'relay' / policy.ENGINES_NAME
+    relay_engines.write_text(json.dumps({'': None}))
+    world.env.stop(world.project, world.state)
+    assert relay_engines.is_file()
+
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped') as exc:
+        world.jail.launcher.rollback()
+    assert str(world.project) in str(exc.value)
+    monkeypatch.setattr(world.env, 'engine_on', lambda *args, **kw: world.env.backend())
+    monkeypatch.setattr(sys, 'argv', ['jail', 'stop', '--confirm-all-engines-stopped', str(world.project)])
+    assert world.jail.launcher.main() == 0
+    assert not relay_engines.exists()
+    assert world.jail.launcher.rollback() == 0
+
+
 @pytest.mark.parametrize('mode', ['none', 'relay'])
 @pytest.mark.parametrize('first_stop', ['one', 'other'])
 def test_downgrade_waits_for_both_podman_connections(world, installed, monkeypatch, mode, first_stop):
