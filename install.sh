@@ -147,6 +147,11 @@ find_python() {
   return 1
 }
 
+clone_archive() {
+  python="$(find_python)" || { say "the pinned archive needs Python 3.12 or newer"; return 1; }
+  "$python" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from install import clone_archive; clone_archive(*sys.argv[2:])' "$HERE/containers" "$@"
+}
+
 # A field of an os-release file, read as data (never sourced).
 os_field() (
   PATH="$PRIVILEGED_PATH"
@@ -182,26 +187,46 @@ change_apparmor() {
     config="kernel.apparmor_restrict_unprivileged_userns=0"
     fail() { printf "jail install: %s\n" "$*" >&2; exit 1; }
     before="$(cat "$setting")"
+    pending="$file.pending"
+    ours() { [ -f "$1" ] && [ ! -L "$1" ] && printf "%s\n%s\n" "$marker" "$config" | cmp -s - "$1"; }
+    if [ -e "$pending" ] || [ -L "$pending" ]; then
+      ours "$pending" || fail "$pending is not an unchanged Jail bootstrap setting; resolve it by hand"
+    fi
     if [ "$action" = lift ]; then
       if [ -e "$file" ] || [ -L "$file" ]; then
-        fail "$file already exists; resolve it before lifting the restriction"
+        ours "$file" || fail "$file already exists; resolve it before lifting the restriction"
+        case "$before" in 0|1) ;; *) fail "unexpected runtime restriction" ;; esac
+        printf "0\n" > "$setting" || fail "could not finish the managed AppArmor change"
+        if [ -e "$pending" ]; then rm -- "$pending"; fi
+        exit 0
       fi
-      [ "$before" = 1 ] || fail "the runtime restriction changed; check it before lifting it"
-      # A failed write should leave the managed name free. Keep the staging file on the same filesystem.
-      staged="$(mktemp "$1/.jail-userns.XXXXXXXXXX")" || fail "could not stage $file"
-      trap "rm -f -- \"\$staged\"" 0
-      trap "exit 1" HUP INT TERM
-      printf "%s\n%s\n" "$marker" "$config" > "$staged" || fail "could not write $file"
-      chmod 0644 "$staged" || fail "could not set permissions for $file"
-      ln -T -- "$staged" "$file" || fail "could not publish $file without replacing an existing entry"
+      if [ ! -e "$pending" ]; then
+        [ "$before" = 1 ] || fail "the runtime restriction changed; check it before lifting it"
+        staged="$(mktemp "$1/.jail-userns.XXXXXXXXXX")" || fail "could not stage $file"
+        trap "rm -f -- \"\$staged\"" 0
+        trap "exit 1" HUP INT TERM
+        printf "%s\n%s\n" "$marker" "$config" > "$staged" || fail "could not write $file"
+        chmod 0644 "$staged" || fail "could not set permissions for $file"
+        ln -T -- "$staged" "$pending" || fail "could not stage $file without replacing an existing entry"
+      fi
+      # sysctl ignores the pending name. Only a change already applied live can take effect on reboot.
       if ! printf "0\n" > "$setting"; then
-        rm -- "$file"
+        rm -- "$pending"
         fail "could not lift the runtime restriction"
       fi
-    else
-      if [ -L "$file" ] || [ ! -f "$file" ] || ! printf "%s\n%s\n" "$marker" "$config" | cmp -s - "$file"; then
-        fail "$file is not an unchanged Jail bootstrap setting; resolve it by hand"
+      if ! ln -T -- "$pending" "$file"; then
+        printf "1\n" > "$setting" || fail "could not restore the runtime restriction"
+        fail "could not publish $file without replacing an existing entry"
       fi
+      rm -- "$pending"
+    else
+      if [ ! -e "$file" ] && [ ! -L "$file" ] && [ -e "$pending" ]; then
+        printf "1\n" > "$setting" || fail "could not restore the runtime restriction"
+        rm -- "$pending"
+        exit 0
+      fi
+      ours "$file" || fail "$file is not an unchanged Jail bootstrap setting; resolve it by hand"
+      if [ -e "$pending" ]; then rm -- "$pending"; fi
       case "$before" in 0|1) ;; *) fail "unexpected runtime AppArmor setting" ;; esac
       printf "1\n" > "$setting" || fail "could not restore the runtime restriction"
       if ! rm -- "$file"; then
@@ -255,6 +280,7 @@ main() {
   case ":$incoming_path:" in *":${HOME%/}/.local/bin:"*) local_bin_on_path=1 ;; esac
   YES=0 DRY=0 PREREQS_ONLY=0 LIFT_USERNS=0 UNDO_USERNS=0
   DIR="${HOME}/jail"
+  EXPLICIT_REPO=0 EXPLICIT_DIR=0
   REPO=https://github.com/sn8kesec/jail.git
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -263,8 +289,8 @@ main() {
       --undo-apparmor-userns) UNDO_USERNS=1 ;;
       --dry-run) DRY=1 ;;
       --prereqs-only) PREREQS_ONLY=1 ;;
-      --dir) shift; DIR="${1:?--dir needs a folder}" ;;
-      --repo) shift; REPO="${1:?--repo needs a URL}" ;;
+      --dir) shift; EXPLICIT_DIR=1; DIR="${1:?--dir needs a folder}" ;;
+      --repo) shift; EXPLICIT_REPO=1; REPO="${1:?--repo needs a URL}" ;;
       -h|--help) usage; exit 0 ;;
       *) echo "install.sh: unknown option $1 (see --help)" >&2; exit 2 ;;
     esac
@@ -402,17 +428,33 @@ main() {
           say "to undo that: run install.sh with --undo-apparmor-userns"
           ;;
         1:0) say "Ubuntu restricts unprivileged user namespaces, so Codex won't start in Jail here. To lift that for the whole machine, permanently, run this again with --lift-apparmor-userns" ;;
-        0:1) say "the AppArmor user namespace restriction is already off; leaving the host setting as it is" ;;
+        0:1)
+          if [ -e "$SYSCTL_D/60-jail-userns.conf.pending" ]; then
+            change_apparmor "Finish the interrupted AppArmor change (with sudo)" lift
+          else
+            say "the AppArmor user namespace restriction is already off; leaving the host setting as it is"
+          fi
+          ;;
       esac
     fi
   fi
 
   # ---- Jail itself ---------------------------------------------------------------------------------------------
   # Run as a file from a checkout (./install.sh), not piped in (curl | sh, where $0 is just the shell).
-  HERE=
-  if [ -f "$0" ]; then HERE="$(cd -- "$(dirname -- "$0")" && pwd)"; fi
+  HERE= ARCHIVE_COMMIT=
+  case "$0" in
+    install.sh|*/install.sh) HERE="$(cd -- "$(dirname -- "$0")" && pwd)" ;;
+  esac
+  if [ -n "$HERE" ] && [ ! -e "$HERE/.git" ] && [ -x "$HERE/bin/jail" ]; then
+    ARCHIVE_COMMIT="$(cat "$HERE/.archive-commit" 2>/dev/null || true)"
+    case "$ARCHIVE_COMMIT" in
+      *[!0-9a-f]*|'') say "source archive has no commit identity; install a tagged source archive"; return 1 ;;
+    esac
+    [ "${#ARCHIVE_COMMIT}" = 40 ] || { say "invalid source archive commit"; return 1; }
+    if [ "$EXPLICIT_DIR" = 0 ]; then DIR="${HOME}/jail-$ARCHIVE_COMMIT"; fi
+  fi
   # .git is a folder in a clone, and a file in a git worktree or submodule.
-  if [ -n "$HERE" ] && [ -x "$HERE/bin/jail" ] && [ -e "$HERE/.git" ]; then
+  if [ "$EXPLICIT_DIR" = 0 ] && [ -n "$HERE" ] && [ -x "$HERE/bin/jail" ] && [ -e "$HERE/.git" ]; then
     CHECKOUT="$HERE"
     say "using this checkout: $CHECKOUT"
   elif [ -x "$DIR/bin/jail" ] && [ -e "$DIR/.git" ]; then
@@ -422,21 +464,48 @@ main() {
     say "$DIR exists but isn't a Jail checkout; choose another folder with --dir"; exit 1
   else
     CHECKOUT="$DIR"
-    step "Download Jail into $DIR" git clone --quiet "$REPO" "$DIR"
+    if [ -n "$ARCHIVE_COMMIT" ]; then
+      step "Download Jail for archive commit $ARCHIVE_COMMIT" clone_archive "$REPO" "$DIR" "$ARCHIVE_COMMIT"
+    else
+      step "Download Jail into $DIR" git clone --quiet -- "$REPO" "$DIR"
+    fi
   fi
   if [ "$PLANNED" -gt 0 ] && [ "$DRY" = 0 ]; then
     say "no terminal to ask on: $PLANNED step(s) above were not run. Run it in a terminal, or with --yes"
     exit 1
   fi
+  if [ "$DRY" = 1 ] && ! command -v git >/dev/null 2>&1; then
+    say "the checkout origin and revision will be checked once Git is installed"
+  elif [ "$PLANNED" = 0 ] || [ -e "$CHECKOUT/.git" ]; then
+    if [ "$EXPLICIT_REPO" = 1 ] && [ "$(git -C "$CHECKOUT" config --local --no-includes --get remote.origin.url)" != "$REPO" ]; then
+      say "the checkout origin differs from --repo; choose a fresh --dir"; return 1
+    fi
+    if [ -n "$ARCHIVE_COMMIT" ] && [ "$(git -C "$CHECKOUT" rev-parse --verify HEAD)" != "$ARCHIVE_COMMIT" ]; then
+      say "archive installation needs a clean checkout at the exact archive commit"; return 1
+    fi
+  fi
+  LAUNCHER="$CHECKOUT/bin/jail"
+  if [ -n "$ARCHIVE_COMMIT" ]; then LAUNCHER="$HERE/bin/jail"; fi
+  # An older checkout cannot migrate a newer installed profile layout.
+  if [ -e "$CHECKOUT/.git" ] && installed="$(installed_command)" &&
+      [ -f "${installed%/bin/jail}/containers/profile-downgrade-layout" ] &&
+      ! grep -qs '"runtimeDirectories"' "$CHECKOUT/containers/build-images.json"; then
+    LAUNCHER="$installed"
+  fi
   if [ "$PREREQS_ONLY" = 1 ]; then
     if [ "$DRY" = 1 ]; then say "dry run: $PLANNED step(s) above would run; nothing was changed"; exit 0; fi
-    say "prerequisites are in place; next: $CHECKOUT/bin/jail setup --from $CHECKOUT"
+    if [ -n "$ARCHIVE_COMMIT" ]; then
+      say "prerequisites are in place; next: $LAUNCHER setup --from $CHECKOUT --from-commit $ARCHIVE_COMMIT"
+    else
+      say "prerequisites are in place; next: $LAUNCHER setup --from $CHECKOUT"
+    fi
     exit 0
   fi
 
-  set -- env JAIL_BOOTSTRAP_BIN_ON_PATH="$local_bin_on_path" "$CHECKOUT/bin/jail" setup --from "$CHECKOUT"
+  set -- env JAIL_BOOTSTRAP_BIN_ON_PATH="$local_bin_on_path" "$LAUNCHER" setup --from "$CHECKOUT"
+  if [ -n "$ARCHIVE_COMMIT" ]; then set -- "$@" --from-commit "$ARCHIVE_COMMIT"; fi
   # An existing checkout may hold an older Jail, which never asks and does not know the flag.
-  if [ "$YES" = 1 ] && grep -Eqs "(^|\\()[[:space:]]*['\"]--no-prompt['\"]," "$CHECKOUT/containers/launcher.py"; then set -- "$@" --no-prompt; fi
+  if [ "$YES" = 1 ] && grep -Eqs "(^|\\()[[:space:]]*['\"]--no-prompt['\"]," "${LAUNCHER%/bin/jail}/containers/launcher.py"; then set -- "$@" --no-prompt; fi
   what="Install Jail from $CHECKOUT (builds its image; the first time takes a few minutes)"
   # Setup's own question gets the terminal, not this script's pipe.
   if [ -n "$TTY" ]; then step "$what" "$@" <"$TTY"; else step "$what" "$@"; fi

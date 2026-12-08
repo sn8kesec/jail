@@ -353,6 +353,18 @@ def test_temporary_runs_mount_the_managed_files_read_only(jail, monkeypatch, cap
     assert not (jail.paths.data_dir() / 'managed').exists()  # a dry run writes nothing
 
 
+def test_temporary_strict_plan_keeps_operator_input_visible_to_the_launch_checks(jail, monkeypatch, capsys, project, tmp_path):
+    source = tmp_path / 'operator.json'
+    source.write_text('{"permissions":{"deny":["Read(.env)"]}}')
+    write('network = ["anthropic"]\nnetwork_strict = true\nmanaged_settings = "' + str(source) + '"\n')
+    doc = dry_run(jail, monkeypatch, capsys, project, '--temp')
+    mounts = doc['services']['agent']['volumes']
+    source_mount, = [v for v in mounts if v['source'] == str(source)]
+    assert source_mount['target'] == jail.config.MANAGED_SOURCE and source_mount['read_only']
+    assert list(doc['services']['agent']['managed_files']).count(CLAUDE) == 1
+    assert sum('dst=' + CLAUDE + ',' in word for word in doc['podman_run']) == 1
+
+
 def test_a_temporary_relay_is_strict_and_its_files_exist(jail, monkeypatch, project):
     monkeypatch.syspath_prepend(str(ROOT / 'tests'))
     from test_lifecycle_races import Temp
@@ -683,6 +695,56 @@ def test_a_table_in_the_images_constraints_stays_itself(jail, monkeypatch, tmp_p
 
 def test_the_claude_file_denies_both_web_tools(jail):
     assert json.loads(jail.sealed.contents()[CLAUDE]) == {'permissions': {'deny': ['WebSearch', 'WebFetch']}}
+
+
+def test_state_keys_respect_existing_volume_case_and_saved_rules(jail, tmp_path):
+    import hashlib
+
+    actual = tmp_path / 'Project'
+    alternate = tmp_path / 'project'
+    actual.mkdir()
+    if not alternate.exists():
+        alternate.mkdir()
+        assert jail.policy.project_key(actual) != jail.policy.project_key(alternate)
+        return
+    old_key = hashlib.sha256(str(alternate).encode()).hexdigest()[:16]
+    old = jail.policy.rules_dir() / (old_key + '.json')
+    old.parent.mkdir(parents=True)
+    data = {'project': str(alternate), 'grants': [], 'denies': [{'host': 'example.org', 'port': 443}]}
+    old.write_text(json.dumps(data))
+    for spelling in (actual, alternate):
+        assert jail.policy.load(spelling) == data
+        assert jail.jail_env.names(spelling)[0] == old_key
+        assert jail.github_broker.binding_path(spelling).stem == old_key
+    canonical_key = hashlib.sha256(str(actual).encode()).hexdigest()[:16]
+    old.with_name(canonical_key + '.json').write_text(json.dumps(dict(data, project=str(actual))))
+    with pytest.raises(ValueError, match='Conflicting Jail state'):
+        jail.policy.load(actual)
+
+
+def test_binding_without_a_project_field_keeps_its_exact_key(jail, project, tmp_path):
+    binding = jail.github_broker.binding_path(project)
+    binding.parent.mkdir(parents=True)
+    binding.write_text('{"repository_ids":[1],"app_id":1,"installation_id":2,"permissions":{"metadata":"read"}}')
+    assert jail.github_broker.binding_for(project)['repository_ids'] == [1]
+    other = tmp_path / 'other'
+    other.mkdir()
+    assert jail.github_broker.binding_for(other) is None
+
+
+def test_strict_settings_preserve_operator_policy(jail):
+    operator = {'permissions': {'deny': ['Read(.env)', 'WebSearch']}, 'env': {'APP_MODE': 'test'}}
+    compiled = jail.sealed.files(managed=json.dumps(operator).encode())[CLAUDE]
+    result = json.loads(compiled.read_text())
+    assert result['env'] == operator['env']
+    assert result['permissions']['deny'] == ['Read(.env)', 'WebSearch', 'WebFetch']
+    assert compiled.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize('bad', [{'permissions': False}, {'permissions': {'deny': 'WebSearch'}}])
+def test_strict_settings_refuse_incompatible_operator_policy(jail, bad):
+    with pytest.raises(ValueError, match='Managed settings permissions'):
+        jail.sealed.files(managed=json.dumps(bad).encode())
 
 
 def test_the_files_are_host_only_and_never_change_under_a_running_container(jail, monkeypatch, project):

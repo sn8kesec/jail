@@ -835,6 +835,17 @@ def test_teardown_restores_the_pending_home_when_start_never_ran(world, mounted_
         'session': env.session_digest(wanted),
     }))
     session.write_text(wanted)
+    for confirm in (False, True):
+        with pytest.raises(ValueError, match='confirm-all-engines-stopped'):
+            env.stop(project, state, confirm_original_engine=confirm)
+        assert (base / env.PENDING_HOME).exists() and session.read_text() == wanted
+    docker = env.docker
+    def list_connections(*args, **kw):
+        if args == ('system', 'connection', 'list', '--format', 'json'):
+            return done('[]')
+        return docker(*args, **kw)
+    monkeypatch.setattr(env, 'docker', list_connections)
+    monkeypatch.setattr(env, 'engine_on', lambda *args, **kw: env.backend())
     if retry:
         configure = env.configure_claude
 
@@ -846,12 +857,12 @@ def test_teardown_restores_the_pending_home_when_start_never_ran(world, mounted_
         with monkeypatch.context() as temporary:
             temporary.setattr(env, 'configure_claude', fail_pending)
             with pytest.raises(ValueError, match='pending home is read-only'):
-                env.stop(project, state)
+                env.confirm_stopped_connections(project, state)
         assert (base / env.PENDING_HOME).exists()
     else:
         assert env.remote_control(project, state, 'off', ('claude',)) == 0
         assert json.loads((home / '.claude/settings.json').read_text())['env'][env.BLANKET] == '1'
-    env.stop(project, state)
+    assert env.main(['stop', '--project', str(project), '--confirm-all-engines-stopped']) == 0
     assert not (base / env.PENDING_HOME).exists() and session.read_text() == before
     assert json.loads((home / '.claude/settings.json').read_text())['env'][env.BLANKET] == '1'
 

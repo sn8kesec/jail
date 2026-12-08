@@ -74,7 +74,7 @@ def setup(jail, monkeypatch, tmp_path):
     monkeypatch.setattr(launcher, 'build_image', engine.build)
     monkeypatch.setattr(launcher.validate, 'candidate', lambda root, tags: list(verdict['problems']))
 
-    def stage(name):
+    def stage(name, manifest):
         def staged(source, allow_dirty=False):
             base = install.controller_dir()
             base.mkdir(parents=True, exist_ok=True)
@@ -82,12 +82,14 @@ def setup(jail, monkeypatch, tmp_path):
                 return name, base / name, False, RECORD
             folder = base / f'.stage-{name}-x'
             (folder / 'containers').mkdir(parents=True)
+            if manifest is not None:
+                (folder / 'containers/build-images.json').write_text(json.dumps(manifest))
             install.lock_tree(folder, False)
             return name, folder, True, RECORD
         return staged
 
-    def run(name, source='/src'):
-        monkeypatch.setattr(launcher, 'stage_controller', stage(name))
+    def run(name, source='/src', manifest=None):
+        monkeypatch.setattr(launcher, 'stage_controller', stage(name, manifest))
         if source is None:  # a rebuild of the installed snapshot this runs from
             monkeypatch.setattr(launcher, 'ROOT', install.controller_dir() / name)
         return launcher.setup(type('A', (), {'source': source, 'allow_dirty': False, 'no_prompt': True})())
@@ -340,14 +342,11 @@ def test_setup_refuses_a_version_that_cannot_read_the_config(jail, setup, monkey
     run('aaa')
     (Path.home() / '.config/jail').mkdir(parents=True)
     (Path.home() / '.config/jail/config.toml').write_text('version = 1\n[profiles.work]\nimage = "lean"\n')
-    promote = jail.launcher.promote_snapshot
-
-    def older(name, root):
-        kept = promote(name, root)
-        jail.install.lock_tree(kept, True)
-        (kept / 'containers/config.py').write_text('def load():\n    raise ValueError("unknown setting image")\n')
-        return kept
-    monkeypatch.setattr(jail.launcher, 'promote_snapshot', older)
+    def older(root, tags):
+        jail.install.lock_tree(root, True)
+        (root / 'containers/config.py').write_text('def load():\n    raise ValueError("unknown setting image")\n')
+        return []
+    monkeypatch.setattr(jail.validate, 'candidate', older)
     with pytest.raises(ValueError, match="bbb can't read .*unknown setting image.*then run jail setup again"):
         run('bbb')
     assert jail.install.current_name() == 'aaa'
@@ -362,6 +361,20 @@ def test_rollback_restores_and_a_second_one_goes_forward(jail, setup):
     assert install.current_name() == 'aaa' and engine.tags['localhost/jail:env'] == install.recorded_images('aaa')['env']
     assert jail.launcher.rollback() == 0
     assert install.current_name() == 'bbb'
+
+
+def test_rollback_with_broken_success_stream_commits_once(jail, setup, monkeypatch):
+    run, engine, _ = setup
+    run('old')
+    run('new')
+    class ClosedStream:
+        def write(self, text):
+            raise BrokenPipeError('closed')
+    with monkeypatch.context() as broken:
+        broken.setattr(jail.launcher.sys, 'stderr', ClosedStream())
+        assert jail.launcher.rollback() == 0
+    assert jail.install.current_name() == 'old'
+    assert engine.tags['localhost/jail:env'] == jail.install.recorded_images('old')['env']
 
 
 def test_rollback_refuses_when_the_previous_images_are_gone(jail, setup):
@@ -874,3 +887,196 @@ def test_an_image_record_from_an_earlier_version_still_reads(jail):
     install.images_record('bad').write_text(json.dumps({'engines': {'default': {'other': 'sha256:0001'}}}))
     with pytest.raises(ValueError, match='not an image record'):
         install.recorded_images('bad')
+
+
+def test_archive_install_can_retry_after_checkout_fails(jail, tmp_path):
+    destination = tmp_path / 'installed'
+    source = str(tmp_path / 'source')
+    subprocess.run(['git', 'init', '-q', source], check=True)
+    subprocess.run(['git', '-C', source, '-c', 'user.name=Test', '-c', 'user.email=test@example.org',
+                    'commit', '-q', '--allow-empty', '-m', 'Release fixture'], check=True)
+    with pytest.raises(subprocess.CalledProcessError):
+        jail.install.clone_archive(source, destination, 'missing-release-commit')
+    assert not destination.exists()
+    assert not list(tmp_path.glob('.jail-clone-*'))
+    commit = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD'], text=True).strip()
+    jail.install.clone_archive(source, destination, commit)
+    assert subprocess.check_output(['git', '-C', destination, 'rev-parse', 'HEAD'], text=True).strip() == commit
+    assert subprocess.run(['git', '-C', destination, 'symbolic-ref', '-q', 'HEAD']).returncode == 1
+
+
+def test_setup_converts_stopped_profiles_before_activating_an_older_checkout(jail, setup, monkeypatch, tmp_path):
+    import jail_env
+    import profiles
+
+    run, engine, _ = setup
+    state = tmp_path / 'state/env-projects'
+    home = state.parent / 'homes/default'
+    home.mkdir(parents=True)
+    monkeypatch.setattr(jail_env, 'DEFAULT_STATE', state)
+    manifest = {'runtimeDirectories': ['/run/jail-t3', '/run/jail-desktop']}
+    run('newer', manifest=manifest)
+    for rel, target in (('.t3', '/run/jail-t3'), ('.claude/remote/run', '/run/jail-desktop')):
+        profiles.profile_runtime_link(home, rel, target)
+    monkeypatch.setattr(jail_env, 'running_containers', lambda backend: ['busy'])
+    run('newer', manifest=manifest)
+    tags = dict(engine.tags)
+    with pytest.raises(ValueError, match='Stop running'):
+        run('older', manifest={})
+    assert not (jail.install.controller_dir() / 'older').exists()
+    assert not jail.install.source_record('older').exists()
+    assert engine.tags == tags
+    assert jail.install.current_name() == 'newer'
+    monkeypatch.setattr(jail_env, 'running_containers', lambda backend: [])
+    with monkeypatch.context() as failing:
+        def fail_switch(name):
+            raise OSError('simulated activation failure')
+        failing.setattr(jail.launcher, 'switch_controller', fail_switch)
+        with pytest.raises(OSError, match='simulated activation failure'):
+            run('older', manifest={})
+    assert not (jail.install.controller_dir() / 'older').exists()
+    assert not jail.install.source_record('older').exists()
+    assert not jail.install.images_record('older').exists()
+    assert jail.install.current_name() == 'newer'
+    assert (home / '.t3').readlink() == Path('/run/jail-t3')
+    assert (home / '.claude/remote/run').readlink() == Path('/run/jail-desktop')
+    assert run('older', manifest={}) == 0
+    assert jail.install.current_name() == 'older'
+    for rel in ('.t3', '.claude/remote/run'):
+        assert (home / rel).is_dir() and not (home / rel).is_symlink()
+
+
+def test_setup_failure_preserves_retained_rollback_records(jail, setup, monkeypatch):
+    run, _, _ = setup
+    run('older')
+    run('newer')
+    old = jail.install
+    paths = (old.source_record('older'), old.images_record('older'))
+    before = [path.read_bytes() for path in paths]
+    def fail_switch(name):
+        raise OSError('activation failed')
+    monkeypatch.setattr(jail.launcher, 'switch_controller', fail_switch)
+    with pytest.raises(OSError, match='activation failed'):
+        run('older')
+    assert old.current_name() == 'newer'
+    assert old.previous_name() == 'older'
+    assert [path.read_bytes() for path in paths] == before
+
+
+def test_setup_checks_the_live_temp_session_before_activation(jail, setup, monkeypatch, tmp_path):
+    run, _, _ = setup
+    run('newer')
+    project = tmp_path / 'project'
+    project.mkdir()
+    import network
+    import policy
+    folder = network.data_dir() / 'sessions/jail-temp-test'
+    folder.mkdir(parents=True)
+    policy.publish(folder, project, mode='open')
+    monkeypatch.setattr(policy, 'pin_engine', lambda _: ('test-engine', None))
+    monkeypatch.setattr(network, 'running_containers', lambda _, name: ['active'] if name == folder.name else [])
+    monkeypatch.setattr(jail.launcher, 'keeps_policies', lambda _: False)
+    with pytest.raises(ValueError, match='End .* before installing'):
+        run('older')
+    assert jail.install.current_name() == 'newer'
+    assert (folder / 'policy.json').is_file()
+
+
+@pytest.mark.parametrize('operation', ['first', 'fresh', 'retained', 'rollback'])
+@pytest.mark.parametrize('after', [False, True])
+def test_interrupt_at_controller_switch(jail, setup, monkeypatch, operation, after, tmp_path, capsys):
+    import jail_env
+    import profiles
+
+    run, engine, _ = setup
+    install = jail.install
+    if operation in ('retained', 'rollback'):
+        run('next')
+    if operation != 'first':
+        run('prior')
+    state = tmp_path / 'state/env-projects'
+    home = state.parent / 'homes/default'
+    home.mkdir(parents=True)
+    monkeypatch.setattr(jail_env, 'DEFAULT_STATE', state)
+    monkeypatch.setattr(jail_env, 'running_containers', lambda backend: [])
+    profiles.profile_runtime_link(home, '.t3', '/run/jail-t3')
+    prior_records = (install.recorded_images('next'), install.recorded_source('next'))
+    monkeypatch.setitem(RECORD, 'path', '/replacement')
+    previous = install.rollback_target()
+    prior_tag = engine.tags.get('localhost/jail:env')
+    point = install.point_current
+    def interrupt(name):
+        if after:
+            point(name)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(install, 'point_current', interrupt)
+    capsys.readouterr()
+    with pytest.raises(KeyboardInterrupt):
+        if operation == 'rollback':
+            jail.launcher.rollback()
+        else:
+            run('next')
+    diagnostic = capsys.readouterr().err
+    if operation == 'rollback':
+        assert ('Another rollback would switch back' in diagnostic) == after
+    else:
+        assert 'run the same installer or setup command again' in diagnostic
+        assert ('next is active' in diagnostic) == after
+    active = 'next' if after else (None if operation == 'first' else 'prior')
+    assert install.current_name() == active
+    assert (home / '.t3').is_symlink() == (not after)
+    if active:
+        assert (install.controller_dir() / 'current').is_dir()
+        image = install.recorded_images(active)['env']
+        assert image in engine.tags.values()
+        if operation == 'rollback':
+            assert engine.tags.get('localhost/jail:env') == (image if after else prior_tag)
+    if not after and operation in ('first', 'fresh'):
+        assert not (install.controller_dir() / 'next').exists()
+    assert install.rollback_target() == (('prior' if operation != 'first' else None) if after else previous)
+    if not after or operation == 'rollback':
+        assert (install.recorded_images('next'), install.recorded_source('next')) == prior_records
+    else:
+        assert install.recorded_source('next')['path'] == '/replacement'
+        assert install.recorded_images('next') != prior_records[0]
+    assert not any(list(install.controller_dir().glob(p)) for p in ('.stage-*', '.activation-*', '.current-*'))
+    if operation != 'rollback':
+        monkeypatch.setattr(install, 'point_current', point)
+        assert run('next') == 0
+        assert install.current_name() == 'next'
+        assert engine.tags['localhost/jail:env'] == (prior_tag or install.recorded_images('next')['env'])
+
+
+def test_rebuild_interrupted_after_writing_images_restores_the_original(jail, setup, monkeypatch):
+    run, engine, _ = setup
+    run('prior')
+    run('current-version')
+    before = jail.install.recorded_images('current-version')
+    live_tag = engine.tags['localhost/jail:env']
+    record = jail.launcher.record_images
+
+    def interrupt(*args):
+        record(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(jail.launcher, 'record_images', interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run('current-version', source=None)
+    assert jail.install.current_name() == 'current-version'
+    assert jail.install.previous_name() == 'prior'
+    assert jail.install.recorded_images('current-version') == before
+    assert engine.tags['localhost/jail:env'] == live_tag
+
+
+def test_first_install_can_finish_after_post_switch_interrupt(jail, setup, monkeypatch, capsys):
+    run, engine, _ = setup
+    with monkeypatch.context() as patch:
+        def interrupt():
+            raise KeyboardInterrupt
+        patch.setattr(jail.launcher, 'link_command', interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            run('first')
+    assert jail.install.current_name() == 'first'
+    assert 'run the same installer or setup command again' in capsys.readouterr().err
+    assert run('first') == 0
+    assert jail.install.rollback_target() is None

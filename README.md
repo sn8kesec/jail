@@ -21,7 +21,7 @@ Jail is designed for operators and developers who want to run coding agents in a
 - Git
 - Rootless Podman
 
-Other Linux distributions and WSL2 are best effort. The bootstrap script installs missing prerequisites on supported platforms.
+On Linux with SELinux enforcing, the default home directory labels can prevent the container from writing its profile. This configuration is unqualified. Other Linux distributions and WSL2 are best effort. The bootstrap script installs missing prerequisites on supported platforms.
 
 ## Quick start
 
@@ -34,6 +34,10 @@ git clone https://github.com/sn8kesec/jail.git ~/jail
 # 2. Install prerequisites, stage the read-only controller, and build the image
 ~/jail/install.sh
 ```
+
+To install a specific release, extract its source archive and run `./install.sh` inside the extracted folder. The installer fetches the commit recorded in the archive and checks out that revision. Run `jail --version` and `jail doctor` to check the installation. To upgrade a pinned installation, run the installer from the next release archive. For a downgrade, stop each shared project on every Podman connection where it runs. Then use the installed command, `jail rollback` or `jail setup --from /path/to/older-checkout`. An installer shipped before 0.2.0 cannot convert the newer profile layout.
+
+When upgrading to 0.2.0, profiles with no explicit Codex approval reviewer use automatic review. An explicit reviewer selection is preserved. See [Profiles](wiki/Profiles.md) for the profile settings.
 
 Open a new terminal when setup finishes so `~/.local/bin` is on your `PATH`. From inside a project directory you want to test on, launch an agent:
 

@@ -805,3 +805,11 @@ def test_a_strict_profile_reaches_its_own_hosts_alone(network_profile):
         for target in ('api.anthropic.com', DENIED_HOST):
             run('jail', 'net', 'deny', target, '--project', str(project))
             run('jail', 'net', 'deny', '--remove', target, '--project', str(project), check=True)
+
+
+def test_recovery_inventories_the_live_engine(project):
+    run('jail', 'exec', str(project), '--', 'true', check=True)
+    busy = run('jail', 'stop', str(project), '--confirm-all-engines-stopped')
+    assert busy.returncode != 0 and 'still runs' in busy.stderr
+    run('jail', 'stop', str(project), check=True)
+    run('jail', 'stop', str(project), '--confirm-all-engines-stopped', check=True)

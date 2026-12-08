@@ -28,6 +28,34 @@ def home(tmp_path):
     return path
 
 
+def test_restoring_a_directory_preserves_an_existing_empty_directory(env, home):
+    profiles = __import__('profiles')
+    (home / 'saved').mkdir()
+    (home / 'destination').mkdir()
+    before = (home / 'destination').stat().st_ino
+    with pytest.raises(FileExistsError):
+        profiles.link_beside(home, 'destination', 'saved')
+    assert (home / 'destination').stat().st_ino == before
+    assert (home / 'saved').is_dir()
+
+
+def test_runtime_link_migrates_an_empty_mountpoint_and_survives_restart(env, home):
+    old = home / '.t3'
+    old.mkdir()
+    env.profile_runtime_link(home, '.t3', '/run/jail-t3')
+    env.profile_runtime_link(home, '.t3', '/run/jail-t3')
+    assert os.readlink(old) == '/run/jail-t3'
+
+
+def test_runtime_link_keeps_files_in_a_legacy_directory(env, home):
+    old = home / '.t3'
+    old.mkdir()
+    (old / 'preferences').write_text('saved')
+    with pytest.raises(ValueError, match='move its contents aside'):
+        env.profile_runtime_link(home, '.t3', '/run/jail-t3')
+    assert (old / 'preferences').read_text() == 'saved'
+
+
 def test_planted_remote_symlink_cannot_redirect_directory_creation(env, home, tmp_path):
     """Mandatory regression 2: a .claude/remote symlink used to make the host create directories outside the profile."""
     outside = tmp_path / 'outside'; outside.mkdir()
@@ -109,3 +137,77 @@ def test_concurrent_desktop_registrations_keep_every_entry(env, tmp_path, monkey
     for t in threads: t.join()
     entries = json.loads((tmp_path / '.claude/settings.json').read_text())['sshConfigs']
     assert sorted(e['id'] for e in entries) == names
+
+
+def test_rollback_restores_both_runtime_directories_before_an_old_launch(env, home, tmp_path, monkeypatch):
+    import jail_env
+    import profiles
+
+    state = tmp_path / 'env-projects'
+    target = tmp_path / 'old-controller'
+    monkeypatch.setattr(jail_env, 'backend', lambda: 'podman')
+    monkeypatch.setattr(jail_env, 'running_containers', lambda backend: ['busy'])
+    for rel, expected in (('.t3', '/run/jail-t3'), ('.claude/remote/run', '/run/jail-desktop')):
+        profiles.profile_runtime_link(home, rel, expected)
+    with pytest.raises(ValueError, match='Stop running'):
+        profiles.restore_runtime_dirs(state, target)
+    monkeypatch.setattr(jail_env, 'running_containers', lambda backend: [])
+    for _ in range(2):
+        profiles.restore_runtime_dirs(state, target)
+    for rel in ('.t3', '.claude/remote/run'):
+        assert (home / rel).is_dir() and not (home / rel).is_symlink()
+        assert (home / rel).stat().st_mode & 0o777 == 0o700
+
+
+@pytest.mark.parametrize('kind', ['file', 'link'])
+def test_downgrade_refuses_unexpected_runtime_entries(env, home, tmp_path, kind):
+    import profiles
+
+    location = home / '.t3'
+    if kind == 'link':
+        location.symlink_to('/unexpected')
+    else:
+        location.write_text('keep')
+    with pytest.raises(ValueError, match='unexpected'):
+        profiles.restore_runtime_dirs(tmp_path / 'env-projects', tmp_path / 'old')
+    assert location.is_symlink() if kind == 'link' else location.read_text() == 'keep'
+
+
+def test_interrupted_unlink_restores_the_runtime_link(env, home, tmp_path, monkeypatch):
+    import profiles
+
+    rel = Path('.t3')
+    expected = '/run/jail-t3'
+    profiles.profile_runtime_link(home, rel, expected)
+    monkeypatch.setattr(profiles, 'runtime_links_to_restore', lambda *_: [(home, rel, expected)])
+    unlink = profiles.os.unlink
+
+    def interrupt(*args, **kwargs):
+        unlink(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patch:
+        patch.setattr(profiles.os, 'unlink', interrupt)
+        with pytest.raises(KeyboardInterrupt), profiles.runtime_layout_for(tmp_path, tmp_path, lambda: False):
+            pytest.fail('conversion should have been interrupted')
+    assert (home / rel).readlink() == Path(expected)
+
+
+def test_interrupt_leaving_a_committed_layout_keeps_the_directory(env, home, tmp_path, monkeypatch):
+    import contextlib
+    import profiles
+
+    rel = Path('.t3')
+    expected = '/run/jail-t3'
+    profiles.profile_runtime_link(home, rel, expected)
+    monkeypatch.setattr(profiles, 'runtime_links_to_restore', lambda *_: [(home, rel, expected)])
+    switched = False
+
+    def interrupt_cleanup(stack):
+        raise KeyboardInterrupt
+
+    with contextlib.suppress(KeyboardInterrupt):
+        with profiles.runtime_layout_for(tmp_path, tmp_path, lambda: switched):
+            switched = True
+            monkeypatch.setattr(contextlib.ExitStack, 'pop_all', interrupt_cleanup)
+    assert (home / rel).is_dir() and not (home / rel).is_symlink()

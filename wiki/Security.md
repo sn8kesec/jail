@@ -15,7 +15,7 @@ Jail limits what an AI coding agent can reach on your workstation and on the net
 
 | Surface | Inside the container | Outside the container |
 | --- | --- | --- |
-| Project and profile files | Selected project folder mounted writable at its host path (falling back to `/workspace` when the host path is reserved), profile home at `/home/agent` (or a dedicated broker home), T3 state at `/home/agent/.t3`, tmpfs scratch, and read-only `/run/jail-sshd` and `/run/codex-policy`. | All other projects and host directories. |
+| Project and profile files | Selected project folder mounted writable at its host path (falling back to `/workspace` when the host path is reserved), profile home at `/home/agent` (or a dedicated broker home), T3 state mounted at `/run/jail-t3` and linked from `/home/agent/.t3`, tmpfs scratch, and read-only `/run/jail-sshd` and `/run/codex-policy`. | All other projects and host directories. |
 | Container OS | Rootless Podman, read-only root filesystem, all Linux capabilities dropped, `no-new-privileges`. | Host kernel and host root; container root maps to your unprivileged user. |
 | Host credentials | None mounted by default. Agent sees only what you sign in to inside the profile or pass via `--provider-env` / `ca_file`. | `~/.ssh`, `~/.aws`, `~/.config/gh`, shell histories, and host credential folders. |
 | Jail controller | Not mounted. | Installed read-only controller, client SSH keys, relay policy rules, and GitHub App private keys. |
@@ -92,7 +92,7 @@ A profile with `network_strict = true`, such as one from the `sealed` template, 
 
 ### What the tool denials cover
 
-The check runs the CLIs of the image, Claude Code 2.1.332 and Codex 0.173.0, against a fake model provider. It reads which tools they offer the model. It covers terminal sessions and SSH commands in a shared container, `--temp` runs, and `--temp --fresh-home` runs.
+The check runs the CLIs of the image, Claude Code 2.1.332 and Codex 0.173.0, against a fake model provider on Ubuntu 24.04 ([integration run](https://github.com/sn8kesec/jail/actions/runs/47507408665)). It reads which tools they offer the model. It covers terminal sessions and SSH commands in a shared container, `--temp` runs, and `--temp --fresh-home` runs.
 
 Claude Desktop, the ChatGPT app, T3 Code and Remote Control are not qualified for a strict profile, and neither is an image of your own (`--image`). They bring a client of their own or start the CLI through one, and nobody has checked what those do with the two files. Jail says so when you use one with a strict profile, and does not stop you. Their relay rules are the same.
 

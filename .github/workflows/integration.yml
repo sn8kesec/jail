@@ -93,17 +93,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # A pull request is checked out as a detached merge commit, which tracks no branch, so jail doctor's update check
-      # fails. Give it a branch that tracks the base, as a clone a person installs from would.
-      - name: Put a pull request's merge commit on a branch that tracks the base
-        if: github.event_name == 'pull_request'
-        env:
-          BRANCH: pr-${{ github.event.number }}
-          BASE: ${{ github.base_ref }}
-        run: |
-          git switch -c "$BRANCH"
-          git config "branch.$BRANCH.remote" origin
-          git config "branch.$BRANCH.merge" "refs/heads/$BASE"
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
@@ -161,7 +150,11 @@ jobs:
       - name: install.sh (prerequisites, jail setup, then jail doctor, which must report ready)
         run: |
           set -o pipefail
-          ./install.sh --yes 2>&1 | tee "$RUNNER_TEMP/setup.log"
+          mkdir "$RUNNER_TEMP/release-source"
+          git archive HEAD | tar -x -C "$RUNNER_TEMP/release-source"
+          test "$(cat "$RUNNER_TEMP/release-source/.archive-commit")" = "$(git rev-parse HEAD)"
+          "$RUNNER_TEMP/release-source/install.sh" --yes --repo "$GITHUB_WORKSPACE" --dir "$RUNNER_TEMP/release-checkout" 2>&1 | tee "$RUNNER_TEMP/setup.log"
+          test "$("$HOME/.local/bin/jail" --version)" = "jail $(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Integration tests
         env:

@@ -39,6 +39,7 @@ from install import (  # noqa: E402
     GIT_UPSTREAM_REMEDY,
     IMAGES,
     VARIANTS,
+    activation_records,
     attempt_tags,
     engine_key,
     read_journal,
@@ -334,7 +335,10 @@ def plan(
         if not p.is_file() or p.is_symlink():
             raise ValueError(f'{where} must be a regular file')
         config.refuse_writable_managed_settings(p, project, where)
-        config.check_managed_settings(p.read_bytes(), where)
+        if source_state is None:  # A real launch reads the policy under the launch lock.
+            from jail_env import read_provider_input
+
+            config.check_managed_settings(read_provider_input(p, where), where)
         mounts.append({'type': 'bind', 'source': str(p), 'target': config.MANAGED_SETTINGS, 'read_only': True})
     env = {k: os.environ[k] for k in ('TERM', 'COLORTERM', 'TERM_PROGRAM', 'TERM_PROGRAM_VERSION') if os.environ.get(k)}
     env.update(
@@ -812,6 +816,17 @@ def podman_machine():
 
 
 def setup(args):
+    try:
+        return staged_setup(args)
+    except KeyboardInterrupt:
+        status_message(
+            'jail: run the same installer or setup command again to finish. '
+            'If jail update was interrupted, run jail setup to finish the active installation, then retry jail update.'
+        )
+        raise
+
+
+def staged_setup(args):
     """A staged install: stage the snapshot, build its images under their own tags, validate both, and only
     then switch the controller and the image tags together. Anything failing leaves the installed Jail as it
     was. The previous snapshot and its images are kept for jail rollback."""
@@ -835,7 +850,9 @@ def setup(args):
         if commit:
             name, root, created = stage_commit(commit)
         elif source:
-            name, root, created, record = stage_controller(source, getattr(args, 'allow_dirty', False))
+            pin = getattr(args, 'from_commit', None)
+            opts = {'expected_commit': pin} if pin else {}
+            name, root, created, record = stage_controller(source, getattr(args, 'allow_dirty', False), **opts)
         if (commit or source) and (root / 'bin/jail-env').exists():
             # A version from before this one reads only image records naming 'local' too, which this setup no
             # longer writes: installed, it couldn't start. Going back to one you had is jail rollback.
@@ -849,7 +866,11 @@ def setup(args):
             name, root, created = ROOT.name, ROOT, False
         # A reinstall of a kept version replaces these only once it passes. A record with no snapshot (an interrupted
         # removal left it) says nothing about which tags still exist.
-        before = None if created else recorded_images(name)
+        prior = current_name()
+
+        def switched():
+            return prior != name and current_name() == name
+
         try:
             attempt = attempt_tags(name)
             add_made_tags(attempt.values())
@@ -869,27 +890,49 @@ def setup(args):
             add_made_tags(tags.values())
             for kind, tag in tags.items():
                 backend().tag_image(ids[kind], tag)
-            if created:
-                root = promote_snapshot(name, root)
-            # Where it came from, recorded with the snapshot before it can become current.
-            if commit:
-                write_source(name, {**args.record, 'commit': commit, 'snapshot': name})
-            elif source:
-                record_source(name, record)
             replaced = set() if created else legacy_tags(name)
             import images
             import jail_env
+            import network
+            from profiles import runtime_layout_for, runtime_links_to_restore
 
-            with launch_lock():
+            def check_target():
                 jail_env.refuse_broker_rollback(root)
                 images.refuse_rollback(root, jail_env.DEFAULT_STATE)
-                readable_config(name, 'jail setup')
-                record_images(name, ids)  # for a rebuild of the current snapshot this is the commit point
-                switch_controller(name)
+                readable_config(name, 'jail setup', root=root)
+                readable_rules(name, 'jail setup', root=root)
+
+            if network.rollback_folders() and not keeps_policies(root):
+
+                def before_policy_cleanup():
+                    check_target()
+                    runtime_links_to_restore(jail_env.DEFAULT_STATE, root)
+
+                before_policy_cleanup()
+                network.stop_for_rollback(stop_relay, before_policy_cleanup, stopped_only=True)
+            with launch_lock():
+                check_target()
+                if network.rollback_folders() and not keeps_policies(root):
+                    raise ValueError('a project started meanwhile; run jail setup again')
+                with (
+                    runtime_layout_for(jail_env.DEFAULT_STATE, root, switched),
+                    activation_records(name, root, created, switched),
+                ):
+                    if created:
+                        promote_snapshot(name, root)
+                    if commit:
+                        write_source(name, {**args.record, 'commit': commit, 'snapshot': name})
+                    elif source:
+                        record_source(name, record)
+                    record_images(name, ids)  # for a rebuild of the current snapshot this is the commit point
+                    switch_controller(name)
         except BaseException:
             if created:
                 discard_stage(root)
-            print('jail: the installed Jail is unchanged', file=sys.stderr)
+            if switched():
+                status_message(f'jail: {name} is active. Setup stopped during finalization.')
+            else:
+                status_message('jail: setup did not complete')
             raise
         finally:
             tidy('removing unneeded image tags', remove_unneeded_tags)
@@ -901,15 +944,14 @@ def setup(args):
         tidy('tagging the new image', lambda: add_live_tags(ids))
         tidy('removing credentials from saved update sources', redact_sources)
     tidy('updating saved desktop entries', refresh_entries)
-    print(f'jail: installed {name}' + (f' from {source}' if source else ''), file=sys.stderr)
     bindir = link_command()
+    status_message(f'jail: installed {name}' + (f' from {source}' if source else ''))
     if not bootstrap_bin_on_path:
         ensure_path(bindir)
     if first and not commit and not getattr(args, 'no_prompt', False):  # jail update never asks
         cli.first_profile()
-    print(
-        'jail: ready. In any project folder run: jail claude -i   (or: jail codex -i, jail shell). Add --apps for Claude Desktop and the ChatGPT app.',
-        file=sys.stderr,
+    status_message(
+        'jail: ready. In any project folder run: jail claude -i   (or: jail codex -i, jail shell). Add --apps for Claude Desktop and the ChatGPT app.'
     )
     return 0
 
@@ -925,12 +967,17 @@ def untag(tag):
     return backend().untag_image(tag)
 
 
+def status_message(message):
+    with contextlib.suppress(OSError, ValueError):
+        print(message, file=sys.stderr, flush=True)
+
+
 def tidy(what, step):
     """Run a step the install itself doesn't depend on: report a failure, and leave the rest to a later setup."""
     try:
         step()
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f'jail: {what} failed ({exc}); a later jail setup tries again', file=sys.stderr)
+        status_message(f'jail: {what} failed ({exc}); a later jail setup tries again')
 
 
 def image_id(name):
@@ -1064,12 +1111,12 @@ def update(args):
     return code
 
 
-def readable_config(name, again='jail rollback'):
+def readable_config(name, again='jail rollback', *, root=None):
     """Refuse a switch to a version that can't read today's ~/.config/jail/config.toml (a setting it
     doesn't know yet makes every command fail there), checked with that version's own parser."""
     if not config.path().is_file():
         return
-    containers = controller_dir() / name / 'containers'
+    containers = (root or controller_dir() / name) / 'containers'
     if not (containers / 'config.py').is_file():
         return  # from before config.toml: it ignores the file
     check = 'import sys; sys.path.insert(0, sys.argv[1]); import config; config.load()'
@@ -1091,7 +1138,7 @@ def readable_config(name, again='jail rollback'):
         )
 
 
-def readable_rules(name):
+def readable_rules(name, again='jail rollback', *, root=None):
     """Refuse a rollback to a version that can't read a project's saved suffix rules: its every start there would
     fail, and a deny it can't read must not be dropped for it."""
     import policy
@@ -1100,12 +1147,12 @@ def readable_rules(name):
     if not rules:
         return
     check = 'import sys; sys.path.insert(0, sys.argv[1]); import policy; policy.covers'
-    containers = controller_dir() / name / 'containers'
+    containers = (root or controller_dir() / name) / 'containers'
     result = subprocess.run([sys.executable, '-I', '-c', check, str(containers)], capture_output=True, timeout=60)
     if result.returncode:
         raise ValueError(
             f"{name} can't read these saved subdomain rules; nothing was changed. Each command drops that rule alone; "
-            'dropping a deny lets through what something else allows there. Run those you accept, then jail rollback:\n'
+            f'dropping a deny lets through what something else allows there. Run those you accept, then {again}:\n'
             + '\n'.join(
                 f'  jail net drop {shlex.quote(rule)} --project {shlex.quote(project)}   # {what}'
                 for project, rule, what in dict.fromkeys((project, rule, what) for project, rule, _, what in rules)
@@ -1166,32 +1213,61 @@ def rollback(args=None):
         checked_images(previous_name())
         keeps = keeps_policies(previous_name())
         if not keeps:
-            network.stop_for_rollback(stop_relay, lambda: checked_images(previous_name()))
+            from profiles import runtime_links_to_restore
+
+            def before_policy_cleanup():
+                checked_images(previous_name())
+                runtime_links_to_restore(jail_env.DEFAULT_STATE, controller_dir() / previous_name())
+
+            runtime_links_to_restore(jail_env.DEFAULT_STATE, controller_dir() / previous_name())
+            network.stop_for_rollback(stop_relay, before_policy_cleanup)
         with launch_lock():  # nothing starts from here on
             # Asked again: a start that came between may have recorded a newer form.
             if network.rollback_folders() and not keeps_policies(previous_name()):
                 raise ValueError('a project started meanwhile; run jail rollback again')
             ids = checked_images(previous_name())
-            # First, so a version that reads the tag starts on its own image; the current one ignores the tag.
+            from profiles import runtime_layout_for
+
+            target = previous_name()
+
+            def switched():
+                return current_name() == target
+
             moved = {}
             try:
-                for kind, image_id in ids.items():
-                    moved[kind] = (
-                        backend()
-                        .run('image', 'inspect', '--format', '{{.Id}}', IMAGES[kind], check=False)
-                        .stdout.strip()
-                    )
-                    backend().tag_image(image_id, IMAGES[kind])
+                with runtime_layout_for(jail_env.DEFAULT_STATE, controller_dir() / target, switched):
+                    # An older controller can read the live tag as soon as the pointer changes.
+                    for kind, image_id in ids.items():
+                        moved[kind] = (
+                            backend()
+                            .run('image', 'inspect', '--format', '{{.Id}}', IMAGES[kind], check=False)
+                            .stdout.strip()
+                        )
+                        backend().tag_image(image_id, IMAGES[kind])
+                    rollback_controller()
+                status_message(
+                    f'jail: rolled back to {target}; images restored too; running containers keep theirs until they restart (jail stop)'
+                )
             except BaseException:
-                for kind, image_id in moved.items():  # put each back, or remove one that didn't exist before
-                    if image_id:
-                        backend().tag_image(image_id, IMAGES[kind], check=False)
-                    else:
-                        untag(IMAGES[kind])
+                if switched():
+                    status_message(f'jail: rolled back to {target}. Another rollback would switch back.')
+                else:
+                    for kind, image_id in moved.items():
+                        if image_id:
+                            backend().tag_image(image_id, IMAGES[kind], check=False)
+                        else:
+                            untag(IMAGES[kind])
                 raise
-            rollback_controller()
-    print('jail: images restored too; running containers keep theirs until they restart (jail stop)', file=sys.stderr)
     return 0
+
+
+class InstalledVersion(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        import tomllib
+
+        with (ROOT / 'pyproject.toml').open('rb') as metadata:
+            print('jail', tomllib.load(metadata)['project']['version'])
+        parser.exit()
 
 
 def main():
@@ -1202,6 +1278,7 @@ def main():
         + '|'.join(TOOLS)
         + ' [project] [-i] [--apps] [--remote] [-- arguments]: jail claude and jail codex start the project\'s container; -i opens the tool in it; --apps connects Claude Desktop and the ChatGPT app; --remote turns on Remote Control. The other verbs run in that container; --acp, as in jail grok --acp, runs a harness as an ACP agent for a client on this computer. jail claude --help lists every option.',
     )
+    p.add_argument('--version', nargs=0, action=InstalledVersion, help='show the installed Jail version and exit')
     sub = p.add_subparsers(dest='action', required=True)
     setup_parser = sub.add_parser(
         'setup',
@@ -1213,6 +1290,7 @@ def main():
         dest='source',
         help='Jail git checkout to install (default: this checkout; required to update an installed Jail)',
     )
+    setup_parser.add_argument('--from-commit', help='require the selected checkout to contain this exact clean commit')
     setup_parser.add_argument(
         '--allow-dirty', action='store_true', help='install uncommitted changes from the checkout'
     )
@@ -1231,7 +1309,12 @@ def main():
     stop_parser.add_argument(
         '--confirm-original-engine',
         action='store_true',
-        help='confirm the original Podman engine for staged broker state',
+        help='confirm the original Podman engine for staged broker state or a stale stopped project',
+    )
+    stop_parser.add_argument(
+        '--confirm-all-engines-stopped',
+        action='store_true',
+        help='recover ordinary project records after stopping every copy, including unregistered engines; checks all configured connections',
     )
     gh_parser = sub.add_parser(
         'github', help='optional GitHub App token broker: short-lived, repository-scoped tokens (host only)'
@@ -1516,6 +1599,7 @@ def main():
 
         flags = [
             *(['--remote'] if args.remote else []),
+            *(['--confirm-all-engines-stopped'] if args.confirm_all_engines_stopped else []),
             *(['--confirm-original-engine'] if args.confirm_original_engine else []),
         ]
         return jail_env.main(['off' if args.apps else 'stop', '--project', args.project, *flags])
@@ -1635,9 +1719,13 @@ def temporary(args, stdio, arguments):
         source_state=source_state,
         managed_settings=settings['managed_settings'],
     )
+    operator_settings = None
     if strict:
-        files = sealed.files(write=not args.dry_run)
-        doc['services']['agent']['managed_files'] = {target: str(path) for target, path in files.items()}
+        for volume in doc['services']['agent']['volumes']:
+            if volume['target'] == sealed.CLAUDE:
+                # The engine's mount list also protects the original policy from later writable mounts.
+                operator_settings = Path(volume['source'])
+                volume['target'] = config.MANAGED_SOURCE
         if args.image:
             print('jail: ' + sealed.note(profile), file=sys.stderr)
     if plugin_set := plugins.current(profile, write=not args.dry_run):
@@ -1649,6 +1737,12 @@ def temporary(args, stdio, arguments):
                 + str(plugins.PLUGIN_BIN),
                 file=sys.stderr,
             )
+
+    def compile_settings():
+        data = jail_env.read_provider_input(operator_settings, 'Managed settings') if operator_settings else None
+        files = sealed.files(write=not args.dry_run, managed=data)
+        doc['services']['agent'].setdefault('managed_files', {}).update({target: str(p) for target, p in files.items()})
+
     home = doc['volumes']['home']
     if args.fresh_home:
         home['name'] = session + '-home'
@@ -1659,6 +1753,8 @@ def temporary(args, stdio, arguments):
             )
         home['name'] = args.volume
     if args.dry_run:
+        if strict:
+            compile_settings()
         # The plan, and the exact podman run it becomes (hardening and the profile's settings included).
         print(json.dumps({**doc, 'podman_run': run_args(doc, session, inside)}, indent=2))
         return 0
@@ -1716,6 +1812,15 @@ def temporary(args, stdio, arguments):
     created_volumes = []
     try:  # everything this run creates is inside, so any failure still removes it
         recheck_mount_sources(sources, previous=source_state)
+        if strict:
+            compile_settings()
+        elif settings['managed_settings']:
+            source = next(
+                v['source'] for v in doc['services']['agent']['volumes'] if v['target'] == config.MANAGED_SETTINGS
+            )
+            config.check_managed_settings(
+                jail_env.read_provider_input(Path(source), 'Managed settings'), 'Managed settings'
+            )
         if args.volume:
             if not backend().volume_exists(args.volume):
                 raise ValueError(f'no volume named {args.volume}; list them with: podman volume ls --filter name=jail-')

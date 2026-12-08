@@ -270,7 +270,9 @@ def parse_permissions(items):
 
 
 def binding_path(project):
-    return state_dir() / 'bindings' / (hashlib.sha256(str(project).encode()).hexdigest()[:16] + '.json')
+    from paths import project_state_key
+
+    return state_dir() / 'bindings' / (project_state_key(project) + '.json')
 
 
 def binding_revision(binding):

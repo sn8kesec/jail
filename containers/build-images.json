@@ -9,6 +9,7 @@
     "node": "sha256:b20fe038d9592822dd534600a1ddf467e985178aa3fed60ec441a056c2cc45bd",
     "python": "sha256:739ba32ae445e8d58f3d90feb85f83bebc8346f8dd280fa1eb5848f4ff1ed163"
   },
+  "runtimeDirectories": ["/run/jail-desktop", "/run/jail-t3"],
   "variants": {
     "env": {
       "harnesses": ["claude", "codex", "t3"],

@@ -41,6 +41,7 @@ import worktrees
 from install import controller_dir, current_name, image_for, installed, refuse_other_target
 from launcher import CODEX_LABEL, engine, engine_basic, limit_args, project_target
 from paths import (
+    project_state_key,
     checked_workspace,
     current_state_bind,
     data_dir,
@@ -61,6 +62,7 @@ from paths import (
     retire_project_hint,
     running_containers,
     state_path_symlink,
+    stopping_project,
     validate_state_root,
     same_folder,
     workspace,
@@ -85,6 +87,7 @@ from profiles import (
     home_dir,
     host_config_lock,
     make_profile_dir,
+    profile_runtime_link,
     open_dir,
     read_profile,
     reconcile_privacy,
@@ -97,6 +100,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_STATE = Path.home() / '.local/share/jail/env-projects'
 BUILD_TAG = os.environ.get('JAIL_ENV_IMAGE', 'localhost/jail:env')
 LABEL = 'io.jail.env-project'
+ATTEMPT_LABEL = 'io.jail.start-attempt'
 # The variables every session gets, whether it arrives by podman exec or by SSH (codex-sshd.conf).
 SESSION_ENV = {
     'PATH': '/opt/venv/bin:/usr/local/bin:/usr/bin:/bin',
@@ -128,7 +132,7 @@ T3_PORT = 3773
 # home (virtiofs) refuses, so that runtime-only folder lives on container-local tmpfs.
 # notmpcopyup keeps it empty: Podman would otherwise copy stale helper folders from the home
 # underneath into the tmpfs as container root, and the helper could not write its token there.
-DESKTOP_RUN = 'type=tmpfs,destination=/home/agent/.claude/remote/run,tmpfs-mode=0700,tmpfs-size=64m,U=true,notmpcopyup'
+DESKTOP_RUN = 'type=tmpfs,destination=/run/jail-desktop,tmpfs-mode=0700,tmpfs-size=64m,U=true,notmpcopyup'
 MOUNTED_HOME = 'mounted-home.json'
 PENDING_HOME = 'pending-home.json'
 BROKER_BINDING_LABEL = 'io.jail.github-binding'
@@ -313,7 +317,7 @@ def login_command(project, state):
 
 
 def names(project):
-    tag = hashlib.sha256(str(project).encode()).hexdigest()[:16]
+    tag = project_state_key(project)
     name = 'jail-env-' + tag
     return tag, name, name + '-relay', name + '-ssh', name + '-net'
 
@@ -448,8 +452,19 @@ def session_digest(session):
     return hashlib.sha256(session.encode()).hexdigest()
 
 
-def settled_home(state, tag):
+def runtime_use(container):
+    return 'runtime-use-' + hashlib.sha256(container.encode()).hexdigest() + '.json'
+
+
+def remember_runtime_use(base, record):
+    if record and record.get('container') and not record.get('binding'):
+        write_managed(base / runtime_use(record['container']), json.dumps(record), 0o600)
+
+
+def settled_home(state, tag, info=None):
     record = read_home_record(state, tag)
+    if info and info.get('Id') and (record or {}).get('container') != info['Id']:
+        record = read_home_record(state, tag, runtime_use(info['Id'])) or record
     if record:
         try:
             session = saved_policy_session(state, tag)
@@ -665,7 +680,7 @@ def remote_off(project, state, tools, profile=None, *, confirm_original_engine=F
 
 def remote_privacy_homes(project, state, live, profile):
     tag = names(project)[0]
-    record = settled_home(state, tag)
+    record = settled_home(state, tag, live)
     pending = read_home_record(state, tag, PENDING_HOME)
     if live is None:
         if record and not pending:
@@ -909,6 +924,65 @@ def broker_records(mounted, pending):
     return [r for r in (mounted, pending) if r and r.get('binding') and (r.get('container') or r is pending)]
 
 
+def confirm_stopped_connections(project, state):
+    """Recover ordinary records from controllers that could forget which engines used a project."""
+    import policy
+
+    tag, name, relay, bridge, _ = names(project)
+    base = state / tag
+    mounted, pending = home_records(state, tag)
+    uses = sorted(base.glob('runtime-use-*.json'))
+    records = [read_home_record(state, tag, path.name) for path in uses]
+    relay_record = base / 'relay' / policy.ENGINES_NAME
+    for path in (base / 'github', relay_record):
+        if link := state_path_symlink(path):
+            raise ValueError(f'Jail state path must not contain symlinks: {link}')
+    if (
+        any(record and record.get('binding') for record in [pending, *records])
+        or (mounted and mounted.get('binding') and mounted.get('container'))
+        or any((base / 'github' / part).exists() for part in ('binding.json', 'app.pem'))
+    ):
+        raise ValueError(
+            'Use the original engine to stop and retire the GitHub broker before recovering ordinary state.'
+        )
+    rows = json.loads(backend().run('system', 'connection', 'list', '--format', 'json').stdout)
+    if rows is None:  # Older Podman versions encode an empty list as null.
+        rows = []
+    if not isinstance(rows, list) or not all(
+        isinstance(row, dict) and isinstance(row.get('Name'), str) and row['Name'] for row in rows
+    ):
+        raise ValueError('Could not list the configured Podman connections')
+    engines = [('selected engine', backend()), ('default engine', engine_on(None))]
+    if platform.system() == 'Linux':
+        engines.append(('local rootless engine', engine_on(None, local=True)))
+    engines.extend((con, engine_on(con)) for con in sorted({row['Name'] for row in rows}))
+    from paths import same_project
+
+    containers = [name, relay, bridge, name + '-github']
+    temporary_records = []
+    for path in sorted((data_dir() / 'sessions').glob('*/' + policy.ENGINES_NAME)):
+        project_file = path.parent / 'project'
+        if state_path_symlink(path) or state_path_symlink(project_file):
+            raise ValueError(f'Cannot verify temporary session state in {path.parent}')
+        if not same_project(project_file.read_text().strip(), project):
+            continue
+        temporary_records.append(path)
+        containers.extend((path.parent.name, path.parent.name + '-relay'))
+    for where, active in engines:
+        for container in containers:
+            if running_containers(active, name=container):
+                raise ValueError(f'{container} still runs on {where}. Stop the project there before confirming.')
+    # The caller also confirmed retired and unnamed connections. Release the migration guard last.
+    if pending:
+        recover_pending_home(project, state)
+    for path in uses:
+        path.unlink(missing_ok=True)
+    for path in [*temporary_records, relay_record]:
+        path.unlink(missing_ok=True)
+    if mounted:
+        write_managed(base / MOUNTED_HOME, json.dumps({**mounted, 'container': None, 'all_uses_tracked': True}), 0o600)
+
+
 def check_broker_engine(project, name, records, *, legacy_staged=False, confirm_original_engine=False):
     if not (records or legacy_staged):
         return
@@ -923,7 +997,7 @@ def check_broker_engine(project, name, records, *, legacy_staged=False, confirm_
 
 
 @engine_operation()
-def stop(project, state, report=True, *, confirm_original_engine=False):
+def stop(project, state, report=True, *, confirm_original_engine=False, failed_attempt=None):
     tag, name, relay, bridge, network = names(project)
     record, pending = home_records(state, tag)
     records = broker_records(record, pending)
@@ -943,11 +1017,18 @@ def stop(project, state, report=True, *, confirm_original_engine=False):
     containers = (name, bridge, relay, broker)
     import policy
 
-    checked = policy.pin_engine(backend()) if policy.relay_engines(state / tag / 'relay') else None
+    base = state / tag
+    uses = sorted(base.glob('runtime-use-*.json'))
+    tracked = record or uses or pending or policy.relay_engines(base / 'relay')
+    checked = policy.pin_engine(backend()) if tracked else ('', None)
+    removed = None
     for item in containers:
         with teardown_step(errors, f'Could not remove {item}'):
-            if inspect(item):
+            info = inspect(item)
+            if info:
                 backend().remove_container(item, force=True, check=True)
+                if item == name:
+                    removed = info
     offline = False
     for item in (network, egress_network(name)):
         with teardown_step(errors, f'Could not remove network {item}'):
@@ -966,14 +1047,57 @@ def stop(project, state, report=True, *, confirm_original_engine=False):
     if {name, relay} <= confirmed and not offline and not (inspect(name) or inspect(relay)):
         with teardown_step(errors, "Could not update the relay's engine record"):
             policy.forget_engine(state / tag / 'relay', backend(), checked)
-    if name in confirmed and broker in confirmed and (has_broker or pending):
+    if name in confirmed and broker in confirmed and not offline and not inspect(name):
         with teardown_step(errors, 'Could not clear stopped project state'):
+            removed_id = (removed or {}).get('Id')
+            labels = (removed or {}).get('Config', {}).get('Labels') or {}
+
+            def same_engine(entry):
+                return bool(checked[0] and checked[0] == entry.get('engine'))
+
+            pending_here = pending and (
+                pending.get('binding')
+                or same_engine(pending)
+                or (pending.get('attempt') and pending['attempt'] in (failed_attempt, labels.get(ATTEMPT_LABEL)))
+            )
             if has_broker:
                 for filename in ('binding.json', 'app.pem'):
                     (staged / filename).unlink(missing_ok=True)
-            recover_pending_home(project, state)
-            if record:
-                write_managed(state / tag / MOUNTED_HOME, json.dumps({**record, 'container': None}), 0o600)
+            if pending_here:
+                recover_pending_home(project, state)
+            for path in uses:
+                use = read_home_record(state, tag, path.name)
+                if use and ((removed_id and use.get('container') == removed_id) or same_engine(use)):
+                    path.unlink()
+            if (
+                record
+                and record.get('container')
+                and (record.get('binding') or removed_id == record['container'] or same_engine(record))
+            ):
+                (base / runtime_use(record['container'])).unlink(missing_ok=True)
+                write_managed(base / MOUNTED_HOME, json.dumps({**record, 'container': None}), 0o600)
+            if (
+                confirm_original_engine
+                and not has_broker
+                and (
+                    (
+                        record
+                        and record.get('container')
+                        and record['container'] != removed_id
+                        and not same_engine(record)
+                    )
+                    or any(base.glob('runtime-use-*.json'))
+                )
+            ):
+                raise ValueError(
+                    'Unverified ordinary state remains. Stop all copies and use --confirm-all-engines-stopped.'
+                )
+            if pending and not pending_here:
+                raise ValueError(
+                    'Could not verify the engine for an interrupted start. Stop all copies and use --confirm-all-engines-stopped for ordinary state, or --confirm-original-engine on the broker engine.'
+                )
+    elif offline and (confirm_original_engine or pending):
+        errors.append('The original Podman engine must be reachable to clear the saved project state.')
     if errors:
         raise ValueError('\n'.join(errors))
     if report:
@@ -1265,7 +1389,7 @@ def check_move(old, project, state):
     return moved
 
 
-def engine_on(connection):
+def engine_on(connection, *, local=False):
     """The engine on a named connection, or on its default one whatever this shell selects."""
 
     def run(*args, capture=True, check=True, timeout=120):
@@ -1274,7 +1398,8 @@ def engine_on(connection):
             for k, v in os.environ.items()
             if k not in ('JAIL_PODMAN_CONNECTION', 'CONTAINER_CONNECTION', 'CONTAINER_HOST')
         }
-        command = [hosttools.find('podman'), *(['--connection', connection] if connection else []), *map(str, args)]
+        route = ['--remote=false'] if local else ['--connection', connection] if connection else []
+        command = [hosttools.find('podman'), *route, *map(str, args)]
         return subprocess.run(command, capture_output=capture, text=True, check=check, timeout=timeout, env=env)
 
     return engine_mod.default_engine(runner=run)
@@ -1565,7 +1690,7 @@ def start_locked(
     info = inspect(name)
     running = info and info['State']['Running']
     if running and not replace and up_to_date(info):
-        record = settled_home(state, tag)
+        record = settled_home(state, tag, info)
         if (
             read_home_record(state, tag, PENDING_HOME)
             or not matches_home(info, record)
@@ -1588,6 +1713,16 @@ def start_locked(
         raise ValueError(f'Image {image} is missing; run: jail setup')
     worktrees.check_shared(backend(), controller_image(), project, trees)  # before anything stops
     existing = info or inspect(bridge) or inspect(relay) or inspect(name + '-github')
+    mounts = dict(files or {})
+    if strict:
+        managed = mounts.pop(sealed.CLAUDE, None)
+        data = read_provider_input(Path(managed['source']), 'Managed settings') if managed else None
+        if managed and hashlib.sha256(data).hexdigest() != managed['sha256']:
+            raise ValueError('Managed settings changed during launch; retry the command')
+        if managed:
+            mounts[config.MANAGED_SOURCE] = managed
+        for target, path in sealed.files(managed=data).items():
+            mounts[target] = {'source': str(plain(path))}
     if existing:
         recheck_mount_sources(sources, previous=previous)
         stop(project, state, report=False)
@@ -1609,12 +1744,25 @@ def start_locked(
         subprocess.run(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True)
     key.chmod(0o600)
     write_managed(policy / 'client.pub', (base / 'client_key.pub').read_text())
+    # A previous interrupted launch must be settled on its own engine before this slot is reused.
+    pending_record = read_home_record(state, tag, PENDING_HOME)
+    use_engine, use_connection = (
+        (selected_engine, selected_connection) if github else relay_policy.pin_engine(backend())
+    )
+    if (
+        pending_record
+        and not pending_record.get('binding')
+        and not (use_engine and pending_record.get('engine') == use_engine)
+    ):
+        raise ValueError('An interrupted start remains. Run jail stop on its original engine before starting again.')
     recover_pending_home(project, state)
     left = last_profile(state, tag)
     old_home = project_home(project, state, left) if left else None
     session_file = policy / 'session.json'
     old_session = session_file.read_text() if session_file.is_file() else None
     old_record = read_home_record(state, tag)
+    remember_runtime_use(base, old_record)
+    attempt = uuid.uuid4().hex
     pending = base / PENDING_HOME
     try:
         with remote_lock(state):
@@ -1624,8 +1772,9 @@ def start_locked(
                 json.dumps(
                     {
                         **selection,
-                        'connection': selected_connection,
-                        'engine': selected_engine,
+                        'connection': use_connection,
+                        'engine': use_engine,
+                        'attempt': attempt,
                         'session': session_digest(wanted),
                         'previous_container': (old_record or {}).get('container'),
                         'previous_session': old_session,
@@ -1649,8 +1798,8 @@ def start_locked(
             relay_policy.require_strict(relay_dir, strict)
         log = relay_policy.make_log_dir(project) if mode == 'open' else None
         prepare_accounts(policy)
-        make_profile_dir(home, '.claude/remote/run')
-        make_profile_dir(home, '.t3')
+        profile_runtime_link(home, '.claude/remote/run', '/run/jail-desktop')
+        profile_runtime_link(home, '.t3', '/run/jail-t3')
         t3_home = t3_home_dir(state, profile, tag, home)
         sshd = server_identity(base)
         if mode != 'none':
@@ -1708,6 +1857,8 @@ def start_locked(
             f'{VERSION_LABEL}={VERSION}',
             '--label',
             f'{MODE_LABEL}={mode}',
+            '--label',
+            f'{ATTEMPT_LABEL}={attempt}',
             *(['--label', f'{BROKER_BINDING_LABEL}={selection["binding"]}'] if broker else []),
             '--security-opt=seccomp=' + str(ROOT / 'containers/codex-seccomp.json'),
             '--security-opt=' + CODEX_LABEL,
@@ -1719,13 +1870,12 @@ def start_locked(
             '--mount',
             DESKTOP_RUN,
             *mount(home, '/home/agent'),
-            *mount(t3_home, '/home/agent/.t3'),
+            *mount(t3_home, '/run/jail-t3'),
             *mount(sshd, '/run/jail-sshd', True),
             *mount(policy, '/run/codex-policy', True),
             *mount(policy / 'passwd', '/etc/passwd', True),
             *mount(policy / 'group', '/etc/group', True),
-            *[w for target, path in (sealed.files() if strict else {}).items() for w in mount(path, target, True)],
-            *[w for target, f in (files or {}).items() for w in mount(f['source'], target, True, resolve_source=False)],
+            *[w for target, f in mounts.items() for w in mount(f['source'], target, True, resolve_source=False)],
             *plugins.mounts(plugin_set),
             *mount(project, workdir, resolve_source=False),
             *[w for t in trees for w in mount(t['path'], t['path'], resolve_source=False)],
@@ -1810,14 +1960,17 @@ def start_locked(
         record = {
             **selection,
             'container': agent.get('Id'),
-            'connection': selected_connection,
-            'engine': selected_engine,
+            'project': str(project),
+            'all_uses_tracked': old_record.get('all_uses_tracked', False) if old_record else not old_session,
+            'connection': use_connection,
+            'engine': use_engine,
             'session': session_digest(wanted),
             **({'new': True} if new else {}),
         }
         if not matches_home(inspect(name), record):
             raise ValueError('Could not confirm the running container mounted the selected profile home')
         with remote_lock(state):
+            remember_runtime_use(base, record)
             write_managed(base / MOUNTED_HOME, json.dumps(record), 0o600)
             pending.unlink(missing_ok=True)
         if remote and mode == 'none':
@@ -1833,7 +1986,7 @@ def start_locked(
             if inspect(name):
                 logs = backend().logs(name, tail=40)
         try:
-            stop(project, state, report=False)
+            stop(project, state, report=False, failed_attempt=attempt)
         except (OSError, ValueError, subprocess.SubprocessError) as cleanup:
             say(f'Could not finish failed startup cleanup for {name}: {cleanup}')
         output = (logs[0] + logs[1]).strip() if logs else ''
@@ -2244,7 +2397,6 @@ def ensure(
         sealed.refuse_broker(profile, strict, github)
         refuse_offline_broker(profile, mode, github)
         tag = names(project)[0]
-        record = settled_home(state, tag)
         mounted = read_home_record(state, tag)
         pending = read_home_record(state, tag, PENDING_HOME)
         if (
@@ -2258,6 +2410,7 @@ def ensure(
         else:
             identity = None
         info = inspect(name)
+        record = settled_home(state, tag, info)
         if info and info['State']['Running'] and not started_under(info, project, state):
             raise ValueError(
                 f'{project} runs with a different state mount. Stop the project: {retire_project_hint(name, project)}'
@@ -2856,9 +3009,12 @@ def main(argv=None):
     ap.add_argument('--allow-host', action='append', default=[])
     ap.add_argument('--profile')
     ap.add_argument('--confirm-original-engine', action='store_true')
+    ap.add_argument('--confirm-all-engines-stopped', action='store_true')
     ap.add_argument('--remote', action='store_true', help=argparse.SUPPRESS)
     ap.add_argument('--chatgpt-workspace', help='pin Codex sign-in to this ChatGPT workspace ID')
     args, extra = ap.parse_known_args(argv)
+    if args.confirm_all_engines_stopped and (args.command != 'stop' or args.remote or args.confirm_original_engine):
+        ap.error('--confirm-all-engines-stopped requires plain jail stop')
     if args.confirm_original_engine and args.command not in ('stop', 'off'):
         ap.error('--confirm-original-engine is for stop only')
     if args.remote and args.command not in ('stop', 'off'):
@@ -2911,6 +3067,20 @@ def main(argv=None):
         return connect(chosen, state)
     # Status, stop and off mount nothing, so they skip the tree walk and credential check; a project
     # that gained a credential directory since it started can still be stopped.
+    if args.command == 'stop' and not args.remote and not args.confirm_all_engines_stopped:
+        with stopping_project(chosen) as unknown, project_lock(chosen):
+            if not chosen.is_dir() and not (state / names(chosen)[0]).is_dir():
+                raise ValueError('Select an existing directory')
+            options = {'confirm_original_engine': True} if args.confirm_original_engine else {}
+            if unknown:
+                options['report'] = False
+            stop(chosen, state, **options)
+            if unknown:
+                raise ValueError(
+                    'Could not verify all project identities after stop. Check damaged state keys: '
+                    + ', '.join(sorted(unknown))
+                )
+        return 0
     if args.command in ('status', 'stop', 'off', 'remote-off'):
         stop_options = {'confirm_original_engine': True} if args.confirm_original_engine else {}
         if not chosen.is_dir() and not (state / names(chosen)[0]).is_dir():
@@ -2924,8 +3094,8 @@ def main(argv=None):
             return stop_project(
                 chosen, state, apps=args.command == 'off', remote=args.remote, stop_options=stop_options
             )
-        with project_lock(chosen):
-            stop(chosen, state, **stop_options)
+        with project_lock(chosen), launch_lock():
+            confirm_stopped_connections(chosen, state)
         return 0
     if args.command == 'remote-on':
         return remote_control(project, state, 'on', tuple(args.tool or REMOTE_TOOLS), project_identity=project_identity)

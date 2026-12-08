@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
+import shlex
+import sys
 import uuid
 from pathlib import Path
 
-from paths import legacy_roots, overlaps
+from paths import legacy_roots, overlaps, printable
 
 
 PROXY = 'http://agent-proxy:3128'
@@ -198,13 +201,26 @@ def rename_beside(root, rel, name):
         os.close(dirfd)
 
 
+def rename_exclusive(dirfd, source, destination):
+    """Move a directory without replacing anything at its final name."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    # Darwin RENAME_EXCL and Linux RENAME_NOREPLACE both reserve the destination atomically.
+    name, flag = ('renameatx_np', 4) if sys.platform == 'darwin' else ('renameat2', 1)
+    exclusive = getattr(libc, name, None)
+    if exclusive is None:
+        raise ValueError(f'This host cannot safely rename {source} without replacing {destination}')
+    if exclusive(dirfd, os.fsencode(source), dirfd, os.fsencode(destination), flag) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code), str(destination))
+
+
 def link_beside(root, rel, name):
     """Give a file with this name in the folder of rel the name of rel, which must be free, and only that name."""
     path = Path(rel)
     dirfd = open_dir(root, path.parent)
     try:
         if stat.S_ISDIR(os.stat(name, dir_fd=dirfd, follow_symlinks=False).st_mode):
-            os.rename(name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd)  # replaces an empty folder at most
+            rename_exclusive(dirfd, name, path.name)
             return
         os.link(name, path.name, src_dir_fd=dirfd, dst_dir_fd=dirfd, follow_symlinks=False)
         os.unlink(name, dir_fd=dirfd)
@@ -250,6 +266,133 @@ def remove_empty_dir(root, rel):
             os.rmdir(path.name, dir_fd=dirfd)
         finally:
             os.close(dirfd)
+
+
+def profile_runtime_link(root, rel, target):
+    """Clients still open their standard home paths. The engine mounts only under the image-owned /run."""
+    path = Path(rel)
+    parent = open_dir(root, path.parent, create=True)
+    try:
+        try:
+            os.symlink(target, path.name, dir_fd=parent)
+            return
+        except FileExistsError:
+            pass
+        if stat.S_ISLNK(os.stat(path.name, dir_fd=parent, follow_symlinks=False).st_mode):
+            if os.readlink(path.name, dir_fd=parent) == target:
+                return
+            raise ValueError(f'{rel} must point to {target}')
+        # Old versions created an empty mount point. Keep any existing user files.
+        try:
+            os.rmdir(path.name, dir_fd=parent)
+        except OSError as exc:
+            raise ValueError(f'Cannot migrate {rel}: move its contents aside before starting Jail') from exc
+        os.symlink(target, path.name, dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+@contextlib.contextmanager
+def runtime_layout_for(state, target, switched):
+    """Keep the converted directories only after the new controller becomes current."""
+    undo = contextlib.ExitStack()
+    try:
+        restore_runtime_dirs(state, target, undo)
+        yield
+    except BaseException:
+        if not switched():
+            undo.close()
+        raise
+
+
+def runtime_links_to_restore(state, target):
+    """An older controller needs ordinary mount points in profiles. Call under the launch lock."""
+    import jail_env
+
+    manifest = target / 'containers/build-images.json'
+    if manifest.is_file() and json.loads(manifest.read_text()).get('runtimeDirectories'):
+        return []
+    root = state.parent / 'homes'
+    homes = (
+        [p for p in root.iterdir() if p.is_dir() and not p.is_symlink()]
+        if root.is_dir() and not root.is_symlink()
+        else []
+    )
+    homes.extend(p for group in broker_profile_homes(state).values() for p in group)
+    links = []
+    for home in homes:
+        for rel, expected in (('.t3', '/run/jail-t3'), ('.claude/remote/run', '/run/jail-desktop')):
+            item = in_profile(home, rel)
+            if item and not (stat.S_ISDIR(item.st_mode) or stat.S_ISLNK(item.st_mode)):
+                raise ValueError(f'Cannot downgrade with an unexpected file at {home / rel}')
+            if item and stat.S_ISLNK(item.st_mode):
+                fd = open_dir(home, Path(rel).parent)
+                try:
+                    if os.readlink(Path(rel).name, dir_fd=fd) != expected:
+                        raise ValueError(f'Cannot downgrade with an unexpected link at {home / rel}')
+                    links.append((home, Path(rel), expected))
+                finally:
+                    os.close(fd)
+    if not links:
+        return []
+    legacy = []
+    for pattern in (jail_env.MOUNTED_HOME, jail_env.PENDING_HOME, 'runtime-use-*.json'):
+        for path in sorted(state.glob('*/' + pattern)):
+            record = jail_env.read_home_record(state, path.parent.name, path.name)
+            if not record:
+                continue
+            try:
+                _, saved_project, _ = jail_env.saved_entry(path.parent / 'client_config')
+            except (OSError, ValueError):
+                saved_project = None
+            project = record.get('project') or saved_project
+            if pattern == jail_env.MOUNTED_HOME and not record.get('all_uses_tracked'):
+                command = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
+                legacy.append(f'{printable(command)} (state key {printable(path.parent.name)})')
+                continue
+            if not record.get('container') and pattern == jail_env.MOUNTED_HOME:
+                continue
+            if pattern == jail_env.PENDING_HOME or record.get('binding'):
+                raise ValueError(
+                    'Stop the shared projects with jail stop before rolling back their profile directories'
+                )
+            options = ['--connection', record['connection']] if record.get('connection') else []
+            command = shlex.join(['jail', 'stop', *options, *([str(project)] if project else [])])
+            raise ValueError(
+                f'Stop the shared project on its original engine with {printable(command)} before downgrading. '
+                'After an interrupted stop, use --confirm-original-engine. If its engine changed, stop every copy '
+                'and run jail stop --confirm-all-engines-stopped for this project.'
+            )
+        if legacy:
+            raise ValueError(
+                'Earlier Jail versions could omit an engine. Stop these projects on all connections, '
+                'including unnamed or retired connections, then run:\n' + '\n'.join(legacy)
+            )
+    # Older controllers kept no per-container record, but did record the engines using each relay.
+    import policy
+
+    for directory in sorted(state.glob('*/relay')):
+        if policy.relay_engines(directory):
+            raise ValueError(
+                f'Stop the project on the relay engines listed in {directory / policy.ENGINES_NAME} before downgrading.'
+            )
+    if jail_env.running_containers(jail_env.backend()):
+        raise ValueError('Stop running Jail containers before rolling back their profile directories')
+    return links
+
+
+def restore_runtime_dirs(state, target, undo=None):
+    for home, rel, expected in runtime_links_to_restore(state, target):
+        fd = open_dir(home, rel.parent)
+        try:
+            if os.readlink(rel.name, dir_fd=fd) != expected:
+                raise ValueError(f'Profile link {rel} changed during rollback')
+            if undo is not None:
+                undo.callback(profile_runtime_link, home, rel, expected)
+            os.unlink(rel.name, dir_fd=fd)
+            os.mkdir(rel.name, mode=0o700, dir_fd=fd)
+        finally:
+            os.close(fd)
 
 
 def make_profile_dir(root, rel):

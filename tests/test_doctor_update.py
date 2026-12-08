@@ -747,3 +747,27 @@ def test_a_long_profile_name_keeps_a_gap_before_its_detail(doctor, capsys):
     doctor()
     line = next(l for l in capsys.readouterr().out.splitlines() if 'jail-mac-test: claude' in l)
     assert 'jail-mac-test: claude  ' in line
+
+
+def test_interrupted_update_explains_how_to_finish_an_active_install(jail, checkout, tmp_path, monkeypatch, capsys):
+    work, upstream = checkout
+    install = jail.install
+    old = git(work, 'rev-parse', 'HEAD')[:12]
+    (install.controller_dir() / old).mkdir(parents=True)
+    install.point_current(old)
+    install.record_source(old, install.checkout_source(work))
+    push_upstream_change(upstream, tmp_path)
+
+    def interrupt_after_switch(args):
+        new = args.commit[:12]
+        (install.controller_dir() / new).mkdir()
+        install.record_source(new, {**args.record, 'commit': args.commit})
+        install.switch_controller(new)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(jail.launcher, 'staged_setup', interrupt_after_switch)
+    with pytest.raises(KeyboardInterrupt):
+        update(jail, '--yes')
+    assert 'run jail setup to finish the active installation' in capsys.readouterr().err
+    assert update(jail, '--yes') == 0
+    assert 'up to date' in capsys.readouterr().err

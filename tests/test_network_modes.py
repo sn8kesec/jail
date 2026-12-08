@@ -1603,3 +1603,20 @@ def test_an_older_version_refuses_a_config_with_a_network_mode(jail, tmp_path):
     write(OPEN)
     with pytest.raises(ValueError, match="old can't read .*network_mode"):
         jail.launcher.readable_config('old')
+
+
+def test_setup_preserves_a_live_temporary_run_with_an_older_policy_target(jail, world):
+    session = world.name + '-temp-1'
+    folder = world.sessions / session
+    folder.mkdir(parents=True)
+    jail.policy.publish(folder, world.project, mode='open')
+    world.up.update((session, session + '-relay'))
+    stopped = world.sessions / 'aaa-stopped'
+    stopped.mkdir()
+    jail.policy.publish(stopped, world.project, mode='open')
+    stored = (stopped / 'policy.json').read_bytes()
+    with pytest.raises(ValueError, match='End .* before installing'):
+        jail.network.stop_for_rollback(jail.launcher.stop_relay, stopped_only=True)
+    assert world.up == {session, session + '-relay'}
+    assert (folder / 'policy.json').exists()
+    assert (stopped / 'policy.json').read_bytes() == stored

@@ -1,7 +1,7 @@
 .git
 .venv
 .agent-context
-.xreview-logs
+.*-logs
 .analysis
 .claude
 .github

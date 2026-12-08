@@ -20,7 +20,7 @@ import time
 import uuid
 from pathlib import Path
 
-from paths import data_dir, state_path_symlink
+from paths import data_dir, project_state_key as project_key, same_project, state_path_symlink
 
 PRESETS_FILE = Path(__file__).resolve().parent / 'presets.json'
 POLICY_NAME = 'policy.json'
@@ -145,10 +145,6 @@ def duration(text):
     return int(match[1]) * UNITS[match[2]]
 
 
-def project_key(project):
-    return hashlib.sha256(str(project).encode()).hexdigest()[:16]
-
-
 def rules_dir():
     return Path.home() / '.local/share/jail/policy'
 
@@ -221,6 +217,8 @@ def write_atomic(path, text, mode=0o600):
 
 
 def save(project, data):
+    if same_project(data['project'], project):
+        data = dict(data, project=str(project))
     write_atomic(rules_path(project), json.dumps(data, indent=2) + '\n')
 
 
@@ -280,7 +278,7 @@ def drop(project, target):
         raise ValueError(f'{target}: name a suffix as jail net show does, such as *.example.org')
     with rules_lock(project):
         data = load(project)
-        if data['project'] != str(project):
+        if not same_project(data['project'], project):
             raise ValueError(f"{rules_path(project)} holds the rules of {data['project']}; nothing was dropped")
         rows = []
         for key, what in (('grants', 'allowed'), ('denies', 'denied')):
@@ -305,6 +303,10 @@ def note_project(directory, project):
     meta = directory / 'project'
     if not meta.exists():
         write_atomic(meta, str(project) + '\n', 0o644)
+    elif not meta.is_symlink() and meta.is_file():
+        previous = meta.read_text().rstrip('\n')
+        if previous != str(project) and same_project(previous, project):
+            write_atomic(meta, str(project) + '\n', 0o644)
 
 
 def relay_schema(directory):

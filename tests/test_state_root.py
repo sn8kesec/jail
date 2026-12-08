@@ -628,7 +628,7 @@ def test_symlink_in_default_state_never_validates_a_live_relay(jail, project, tm
     network = importlib.import_module('network')
     policy = importlib.import_module('policy')
     args = type('A', (), {'project': str(project), 'action': 'deny', 'target': 'github.com', 'remove': False})
-    with pytest.raises(ValueError, match='still uses legacy policy'):
+    with pytest.raises(ValueError, match='still uses legacy policy|Project record must be a regular file'):
         network.policy_command(args)
     assert any(row['host'] == 'github.com' for row in policy.read_compiled(alternate / tag / 'relay')['destinations'])
 

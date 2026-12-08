@@ -58,7 +58,23 @@ def install_controller(source, allow_dirty=False):
     return target
 
 
-def stage_controller(source, allow_dirty=False):
+def clone_archive(repo, destination, commit):
+    """Publish a complete pinned checkout. An interrupted clone leaves its destination available on retry."""
+    from profiles import rename_exclusive
+
+    dest = Path(destination).absolute()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.jail-clone-', dir=dest.parent) as stage:
+        subprocess.run(['git', 'clone', '--no-checkout', '--quiet', '--', repo, stage], check=True)
+        subprocess.run(['git', '-C', stage, 'checkout', '--quiet', '--detach', commit], check=True)
+        fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            rename_exclusive(fd, Path(stage).name, dest.name)
+        finally:
+            os.close(fd)
+
+
+def stage_controller(source, allow_dirty=False, *, expected_commit=None):
     """Copy the committed Jail source into a read-only, versioned snapshot outside every project, without
     making it current. Returns (name, path, created, where it came from: see checkout_source). A new snapshot
     is staged in a hidden .stage-* folder (path), so an interrupted install never leaves something that looks installed; promote_snapshot gives it
@@ -80,6 +96,8 @@ def stage_controller(source, allow_dirty=False):
     git_dir, common, _, _ = checkout_head(source)
     record, objects = checkout_source(source), checkout_objects(common)
     commit = record['commit']
+    if expected_commit is not None and (commit != expected_commit or allow_dirty):
+        raise ValueError('archive installation requires committed source at the exact archive commit')
     try:
         commit = mirror_git('rev-parse', '--verify', commit + '^{commit}', objects=objects)
     except ValueError as exc:
@@ -233,6 +251,34 @@ def promote_snapshot(name, stage):
     return target
 
 
+@contextlib.contextmanager
+def activation_records(name, stage, created, switched):
+    directory = controller_dir()
+    promoted = directory / name
+    new_destination = created and not promoted.exists()
+    with tempfile.TemporaryDirectory(prefix='.activation-', dir=directory) as tmp:
+        records = [source_record(name), images_record(name)]
+        for path in records:
+            if path.is_symlink():
+                raise ValueError(f'Unexpected symlink in controller metadata: {path}')
+            if path.exists():
+                os.link(path, Path(tmp) / path.name)
+        try:
+            yield
+        except BaseException:
+            if switched():
+                raise
+            for path in records:
+                backup = Path(tmp) / path.name
+                if backup.exists():
+                    backup.replace(path)
+                else:
+                    path.unlink(missing_ok=True)
+            if new_destination and not stage.exists() and promoted.is_dir():
+                promoted.rename(stage)
+            raise
+
+
 def discard_stage(stage):
     stage = Path(stage)
     if stage.name.startswith('.stage-') and stage.is_dir() and not stage.is_symlink():
@@ -279,8 +325,11 @@ def read_journal():
 def point_current(name):
     """The commit point: one atomic symlink replace. Code and images both follow it (see image_for)."""
     link = controller_dir() / f'.current-{uuid.uuid4().hex}'
-    link.symlink_to(name)
-    link.replace(controller_dir() / 'current')
+    try:
+        link.symlink_to(name)
+        link.replace(controller_dir() / 'current')
+    finally:
+        link.unlink(missing_ok=True)
 
 
 def switch_controller(name):
@@ -547,7 +596,6 @@ def rollback_controller():
     name, now = previous_name(), current_name()
     write_journal(now, name, name)  # afterwards the target is where we came from; if interrupted, still name
     point_current(name)
-    print(f'jail: rolled back to {name}', file=sys.stderr)
     return 0
 
 

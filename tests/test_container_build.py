@@ -154,7 +154,7 @@ def test_containerignore_excludes_non_runtime_context_and_keeps_runtime_files():
     patterns = (ROOT / '.containerignore').read_text().splitlines()
 
     excluded = (
-        '.xreview-logs/pass1.json',
+        '.build-logs/result.txt',
         '.analysis/report.md',
         '.claude/settings.json',
         '.github/workflows/ci.yml',

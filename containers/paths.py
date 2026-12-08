@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
+import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
 import shlex
 import stat
+import unicodedata
 from pathlib import Path
 
 from engine import EngineCommandError
@@ -47,11 +51,31 @@ def printable(text):
     return ''.join(c if c.isprintable() else c.encode('unicode_escape').decode() for c in str(text))
 
 
+def resolved_path(path):
+    resolved = Path(path).expanduser().resolve()
+    if hasattr(fcntl, 'F_GETPATH') and resolved.is_dir():
+        # macOS preserves the input case in realpath even on case-insensitive volumes.
+        try:
+            before = resolved.stat()
+            fd = os.open(resolved, os.O_EVTONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ELOOP, errno.ENOTDIR):
+                raise
+            raise ValueError(f'{resolved} was replaced while Jail checked it; retry the command') from exc
+        try:
+            if not os.path.samestat(before, os.fstat(fd)):
+                raise ValueError(f'{resolved} was replaced while Jail checked it; retry the command')
+            return Path(os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b'\0', 1)[0]))
+        finally:
+            os.close(fd)
+    return resolved
+
+
 def plain(path):
     p = Path(path).expanduser()
     if p.is_symlink():
         raise ValueError('Select a real path, not a symlink')
-    return p.resolve()
+    return resolved_path(p)
 
 
 CREDENTIAL_DIRS = ('.aws', '.azure', '.ssh', '.kube', '.gnupg')
@@ -115,6 +139,102 @@ def config_dir():
 def state_root():
     """Where Jail keeps each project's host-only state: compiled relay policy, SSH keys, staged broker keys."""
     return data_dir() / 'env-projects'
+
+
+def same_project(recorded, project):
+    """Match an existing directory across filesystem case spellings, or a retired project by its exact path."""
+    if str(recorded) == str(project):
+        return True
+    if not hasattr(fcntl, 'F_GETPATH'):
+        return False
+    if unicodedata.normalize('NFD', str(recorded)).casefold() != unicodedata.normalize('NFD', str(project)).casefold():
+        return False
+    first, second = Path(recorded), Path(project)
+    return (
+        not first.is_symlink()
+        and not second.is_symlink()
+        and first.is_dir()
+        and second.is_dir()
+        and first.samefile(second)
+    )
+
+
+_STOPPING = ContextVar('stopping_project', default=None)
+
+
+@contextlib.contextmanager
+def stopping_project(project):
+    """Plain stop must remain available when another project's records are damaged."""
+    unknown = set()
+    token = _STOPPING.set((project, unknown))
+    try:
+        yield unknown
+    finally:
+        _STOPPING.reset(token)
+
+
+def project_state_key(project):
+    """Reuse an existing project's state when macOS supplies a different spelling of its path."""
+    path = Path(project)
+    if not hasattr(fcntl, 'F_GETPATH'):
+        return hashlib.sha256(str(path).encode()).hexdigest()[:16]
+    canonical = resolved_path(path) if path.is_dir() and not path.is_symlink() else path
+    key = hashlib.sha256(str(canonical).encode()).hexdigest()[:16]
+    root = data_dir()
+    keys = set()
+    known = set()
+    damaged = set()
+    stopping = _STOPPING.get()
+    for pattern in ('env-projects/*/relay/project', 'policy/*.json', 'github/bindings/*.json'):
+        for record in root.glob(pattern):
+            relay = record.name == 'project'
+            stored_key = record.parents[1].name if relay else record.stem
+            if not re.fullmatch('[a-f0-9]{16}', stored_key):
+                continue
+            other_stop_record = stopping and stopping[0] == path and stored_key != key
+            if state_path_symlink(record) or not record.is_file():
+                if other_stop_record:
+                    damaged.add(stored_key)
+                    continue
+                raise ValueError(f'Project record must be a regular file: {record}')
+            try:
+                content = record.read_text()
+            except FileNotFoundError:
+                continue  # Another project's container or binding was removed.
+            except (OSError, UnicodeError):
+                if other_stop_record:
+                    damaged.add(stored_key)
+                    continue
+                raise
+            try:
+                if relay:
+                    spelling = content.rstrip('\n')
+                else:
+                    record_data = json.loads(content)
+                    if (
+                        pattern == 'github/bindings/*.json'
+                        and isinstance(record_data, dict)
+                        and 'project' not in record_data
+                    ):
+                        if stored_key == key:
+                            keys.add(key)
+                        continue  # Older bindings may have only the path hash.
+                    spelling = record_data['project']
+                if not isinstance(spelling, str) or not Path(spelling).is_absolute():
+                    raise ValueError('expected an absolute project path')
+            except (ValueError, KeyError, TypeError) as exc:
+                if other_stop_record:
+                    damaged.add(stored_key)
+                    continue
+                raise ValueError(f'Cannot read project identity in {record}') from exc
+            known.add(stored_key)
+            if same_project(spelling, canonical):
+                keys.add(stored_key)
+    if stopping and stopping[0] == path:
+        stopping[1].update(damaged - known)
+    if len(keys) > 1:
+        raise ValueError(f'Conflicting Jail state for {canonical}: reconcile project records before starting Jail')
+    return next(iter(keys), key)
 
 
 def state_path_symlink(path):
@@ -386,7 +506,7 @@ def launch_gate(sources, engine, *, replacing=None):
 
     The lock (shared by every Jail launch on this host) keeps two launches from passing their checks before
     either container is running, which would put one inside the other unchecked."""
-    from config import MANAGED_SETTINGS
+    from config import MANAGED_SETTINGS, MANAGED_SOURCE
 
     lock = launch_lock()
     try:
@@ -418,7 +538,11 @@ def launch_gate(sources, engine, *, replacing=None):
         for info in others:
             for mount in info.get('Mounts') or []:
                 source = mount.get('Source')
-                if mount.get('Type') != 'bind' or mount.get('Destination') != MANAGED_SETTINGS or not source:
+                if (
+                    mount.get('Type') != 'bind'
+                    or mount.get('Destination') not in (MANAGED_SETTINGS, MANAGED_SOURCE)
+                    or not source
+                ):
                     continue
                 for what, p, writable in sources:
                     if writable and (p in Path(source).parents or identities(p)[0] in passed_through(source)):

@@ -21,6 +21,7 @@ from paths import (
     legacy_containers,
     plain,
     printable,
+    same_project,
     retire_project_hint,
     running_containers,
     state_path_symlink,
@@ -66,7 +67,12 @@ def live_policy_dirs(project):
         for d in sessions.iterdir():
             meta = d / 'project'
             try:
-                if d.is_dir() and not d.is_symlink() and meta.is_file() and meta.read_text().strip() == str(project):
+                if (
+                    d.is_dir()
+                    and not d.is_symlink()
+                    and meta.is_file()
+                    and same_project(meta.read_text().strip(), project)
+                ):
                     dirs.append(d)
             except (FileNotFoundError, NotADirectoryError):
                 continue  # another project's one-off run removed its folder (under its own lock) as this looked
@@ -158,7 +164,7 @@ def rollback_folders():
     return sorted(folder for folder in folders if settle_for_rollback(folder))
 
 
-def stop_for_rollback(stop_relay, check=None):
+def stop_for_rollback(stop_relay, check=None, *, stopped_only=False):
     """Stop every project container and temporary run whose relay has a policy the previous version can't read, and
     remove that policy: the version's jail net commands would fail on it. Raises when one can't be stopped, or may
     still run on another Podman connection; that one's policy stays. check, if given, runs under each project's lock
@@ -166,7 +172,7 @@ def stop_for_rollback(stop_relay, check=None):
     import jail_env
     import policy as relay_policy
 
-    for folder in rollback_folders():
+    def process(folder, preflight):
         if link := state_path_symlink(folder):
             raise ValueError(f'Jail state path must not contain symlinks: {link}')
         shared = folder.name == 'relay'
@@ -175,13 +181,13 @@ def stop_for_rollback(stop_relay, check=None):
             project = Path((folder / 'project').read_text().strip())
         except (FileNotFoundError, NotADirectoryError):
             if not settle_for_rollback(folder):
-                continue  # a temporary run that ended meanwhile
+                return  # a temporary run that ended meanwhile
             raise ValueError(f'{folder} does not say which project it is for; remove it, then retry') from None
         if shared and jail_env.names(project)[1] != name:
             raise ValueError(f'{folder} belongs to another project than it names ({project})')
         with jail_env.engine_operation(), jail_env.project_lock(project):
             if not settle_for_rollback(folder):
-                continue
+                return
             if check:
                 check()
             backend = jail_env.backend()
@@ -192,7 +198,21 @@ def stop_for_rollback(stop_relay, check=None):
             offline = shared and not brokers and not jail_env.inspect(name + '-relay')
             if offline and jail_env.container_mode(jail_env.inspect(name)) == 'none':
                 parts = (name + '-relay',)  # its container has no relay, so it stays up
-            elif brokers or any(jail_env.inspect(c) for c in parts):
+            if stopped_only:
+                if any(running_containers(backend, name=c) for c in parts):
+                    raise ValueError(
+                        f'End {name} on this engine before installing a controller with an older relay policy.'
+                    )
+                elsewhere = relay_policy.relay_engines(folder)
+                if checked[0]:
+                    elsewhere.pop(checked[0], None)
+                if elsewhere:
+                    raise ValueError(
+                        f'Stop all copies, then run jail stop --confirm-all-engines-stopped {shlex.quote(str(project))}'
+                    )
+                if preflight:
+                    return
+            if len(parts) == 2 and (brokers or any(jail_env.inspect(c) for c in parts)):
                 print(f'jail: stopping {name} for {project}', file=sys.stderr)
                 if shared:
                     jail_env.stop(project, state, report=False)
@@ -214,7 +234,7 @@ def stop_for_rollback(stop_relay, check=None):
                 raise ValueError(
                     f'{name} was also started on another Podman connection ({where}) and may still run there. On that '
                     f'connection: {how}, then retry. If nothing of it runs there any more, because that engine is gone or '
-                    f'only changed address, remove {folder / relay_policy.ENGINES_NAME}'
+                    f'only changed address, stop all copies and run jail stop --confirm-all-engines-stopped {shlex.quote(str(project))}'
                 )
             if not shared:
                 stop_relay(name)  # its networks and its folder, which until nothing is left is how a retry finds it
@@ -223,6 +243,13 @@ def stop_for_rollback(stop_relay, check=None):
             # Of a relay that is gone, and first: without its policy a retry no longer finds this folder.
             (folder / relay_policy.FORM_NAME).unlink(missing_ok=True)
             (folder / 'policy.json').unlink(missing_ok=True)
+
+    folders = rollback_folders()
+    if stopped_only:
+        for folder in folders:
+            process(folder, preflight=True)
+    for folder in folders:
+        process(folder, preflight=False)
 
 
 @contextlib.contextmanager
