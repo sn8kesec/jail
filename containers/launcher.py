@@ -832,6 +832,12 @@ def staged_setup(args):
     was. The previous snapshot and its images are kept for jail rollback."""
     bootstrap_bin_on_path = os.environ.pop('JAIL_BOOTSTRAP_BIN_ON_PATH', '') == '1'
     source = getattr(args, 'source', None) or (None if installed(ROOT) else ROOT)
+    pin = getattr(args, 'from_commit', None)
+    if pin is not None:
+        if source is None:
+            raise ValueError('--from-commit needs a checkout; specify it with --from')
+        if not re.fullmatch(r'[0-9a-f]{40}', pin):
+            raise ValueError('--from-commit needs a full 40-character commit ID')
     podman_machine()
     harden_podman_machine_subids()
     with install_lock(), engine_operation():
@@ -850,8 +856,7 @@ def staged_setup(args):
         if commit:
             name, root, created = stage_commit(commit)
         elif source:
-            pin = getattr(args, 'from_commit', None)
-            opts = {'expected_commit': pin} if pin else {}
+            opts = {'expected_commit': pin} if pin is not None else {}
             name, root, created, record = stage_controller(source, getattr(args, 'allow_dirty', False), **opts)
         if (commit or source) and (root / 'bin/jail-env').exists():
             # A version from before this one reads only image records naming 'local' too, which this setup no
@@ -1311,7 +1316,7 @@ def main():
     stop_parser.add_argument(
         '--confirm-original-engine',
         action='store_true',
-        help='confirm the original Podman engine for staged broker state or a stale stopped project',
+        help='confirm cleanup of stopped GitHub broker state on its original Podman engine',
     )
     stop_parser.add_argument(
         '--confirm-all-engines-stopped',

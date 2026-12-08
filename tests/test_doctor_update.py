@@ -322,6 +322,28 @@ def test_update_of_a_pinned_archive_points_to_a_different_tag(jail, installed, m
         update(jail, '--yes')
 
 
+def test_archive_install_records_a_pin_from_a_branch_checkout(jail, checkout):
+    work, _ = checkout
+    (work / 'containers').mkdir()
+    (work / 'containers/launcher.py').write_text('')
+    git(work, 'add', 'containers/launcher.py')
+    git(work, 'commit', '-qm', 'Release fixture')
+    commit = git(work, 'rev-parse', 'HEAD')
+    assert git(work, 'symbolic-ref', 'HEAD') == 'refs/heads/main'
+
+    _, stage, created, record = jail.install.stage_controller(work, expected_commit=commit)
+    if created:
+        jail.install.discard_stage(stage)
+
+    assert record == {
+        'path': str(work.resolve()),
+        'branch': 'HEAD',
+        'commit': commit,
+        'url': None,
+        'upstream_branch': None,
+    }
+
+
 def test_without_a_terminal_it_asks_for_yes(jail, installed, checkout, tmp_path, monkeypatch):
     _, upstream = checkout
     push_upstream_change(upstream, tmp_path)

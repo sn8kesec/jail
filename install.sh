@@ -32,7 +32,7 @@ Options:
   --undo-apparmor-userns
                     Undo the AppArmor change made by this installer, then exit
   --dry-run         only list the steps (nothing is installed, downloaded or run)
-  --dir DIR         where to clone Jail when not run from a checkout (default: ~/jail)
+  --dir DIR         checkout path (default: this checkout, ~/jail, or ~/jail-COMMIT for an archive)
   --repo URL        what to clone (default: https://github.com/sn8kesec/jail.git)
   --prereqs-only    stop after the prerequisites and the clone (no jail setup)
 EOF
@@ -472,7 +472,7 @@ main() {
     if [ -n "$ARCHIVE_COMMIT" ]; then
       step "Download Jail for archive commit $ARCHIVE_COMMIT" clone_archive "$REPO" "$DIR" "$ARCHIVE_COMMIT"
     else
-      step "Download Jail into $DIR" git clone --quiet -- "$REPO" "$DIR"
+      step "Download Jail into $DIR" git clone --quiet --origin origin -- "$REPO" "$DIR"
     fi
   fi
   if [ "$PLANNED" -gt 0 ] && [ "$DRY" = 0 ]; then

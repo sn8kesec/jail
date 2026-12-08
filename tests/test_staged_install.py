@@ -889,7 +889,23 @@ def test_an_image_record_from_an_earlier_version_still_reads(jail):
         install.recorded_images('bad')
 
 
-def test_archive_install_can_retry_after_checkout_fails(jail, tmp_path):
+@pytest.mark.parametrize(
+    ('source', 'commit', 'error'),
+    [
+        (None, 'a' * 40, '--from-commit needs a checkout'),
+        ('/some/checkout', '', '--from-commit needs a full 40-character commit ID'),
+    ],
+)
+def test_setup_rejects_an_invalid_pin_before_starting_podman(jail, monkeypatch, source, commit, error):
+    launcher = jail.launcher
+    monkeypatch.setattr(launcher, 'installed', lambda _: True)
+    monkeypatch.setattr(launcher, 'podman_machine', lambda: pytest.fail('started Podman'))
+    args = type('A', (), {'source': source, 'from_commit': commit})()
+    with pytest.raises(ValueError, match=error):
+        launcher.staged_setup(args)
+
+
+def test_archive_install_can_retry_after_checkout_fails(jail, tmp_path, monkeypatch):
     destination = tmp_path / 'installed'
     source = str(tmp_path / 'source')
     subprocess.run(['git', 'init', '-q', source], check=True)
@@ -900,9 +916,13 @@ def test_archive_install_can_retry_after_checkout_fails(jail, tmp_path):
     assert not destination.exists()
     assert not list(tmp_path.glob('.jail-clone-*'))
     commit = subprocess.check_output(['git', '-C', source, 'rev-parse', 'HEAD'], text=True).strip()
+    monkeypatch.setenv('GIT_CONFIG_COUNT', '1')
+    monkeypatch.setenv('GIT_CONFIG_KEY_0', 'clone.defaultRemoteName')
+    monkeypatch.setenv('GIT_CONFIG_VALUE_0', 'different')
     jail.install.clone_archive(source, destination, commit)
     assert subprocess.check_output(['git', '-C', destination, 'rev-parse', 'HEAD'], text=True).strip() == commit
     assert subprocess.run(['git', '-C', destination, 'symbolic-ref', '-q', 'HEAD']).returncode == 1
+    assert subprocess.check_output(['git', '-C', destination, 'remote'], text=True).strip() == 'origin'
 
 
 def test_setup_converts_stopped_profiles_before_activating_an_older_checkout(jail, setup, monkeypatch, tmp_path):

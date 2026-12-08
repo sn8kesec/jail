@@ -56,6 +56,77 @@ def test_runtime_link_keeps_files_in_a_legacy_directory(env, home):
     assert (old / 'preferences').read_text() == 'saved'
 
 
+def test_runtime_migration_refuses_a_live_container_using_the_profile(env, home, tmp_path, monkeypatch):
+    (home / '.t3').mkdir()
+    running = [{'Name': 'older-project', 'Mounts': [{'Destination': '/home/agent', 'Source': str(home)}]}]
+    monkeypatch.setattr(env, 'running_containers', lambda _: running)
+
+    with pytest.raises(ValueError, match='Stop older-project'):
+        env.check_runtime_mount_migration(tmp_path / 'env-projects', home)
+    assert (home / '.t3').is_dir()
+
+
+@pytest.mark.parametrize('kind', ['legacy', 'legacy-other-profile', 'pending', 'running'])
+def test_runtime_migration_checks_records_from_other_engines(env, home, tmp_path, monkeypatch, kind):
+    state = tmp_path / 'env-projects'
+    project = tmp_path / 'other-project'
+    base = state / env.names(project)[0]
+    base.mkdir(parents=True)
+    (home / '.t3').mkdir()
+    monkeypatch.setattr(env, 'running_containers', lambda _: [])
+    profile = 'other' if kind == 'legacy-other-profile' else 'default'
+    record = {
+        'profile': profile,
+        'home': str(env.home_dir(state, profile)),
+        'project': str(project),
+        'connection': 'other',
+        'all_uses_tracked': not kind.startswith('legacy'),
+        'container': 'other-engine-container' if kind == 'running' else None,
+    }
+    file = base / {
+        'legacy': env.MOUNTED_HOME,
+        'legacy-other-profile': env.MOUNTED_HOME,
+        'pending': env.PENDING_HOME,
+        'running': env.runtime_use('other-engine-container'),
+    }[kind]
+    file.write_text(json.dumps(record))
+
+    with pytest.raises(ValueError, match='Stop project .*other-project'):
+        env.check_runtime_mount_migration(state, home)
+    file.unlink()
+    env.check_runtime_mount_migration(state, home)
+    assert (home / '.t3').is_dir()
+
+
+@pytest.mark.parametrize('broker', [False, True])
+def test_downgrade_gives_recovery_command_for_the_record_type(env, tmp_path, broker):
+    import profiles
+
+    state = tmp_path / 'env-projects'
+    project = tmp_path / 'project'
+    tag = env.names(project)[0]
+    grant = 'a' * 64 if broker else None
+    home = env.home_dir(state, broker=(tag, grant) if broker else None)
+    home.mkdir(parents=True)
+    profiles.profile_runtime_link(home, '.t3', '/run/jail-t3')
+    base = state / tag
+    (base / 'relay').mkdir(parents=True)
+    (base / 'relay/project').write_text(str(project) + '\n')
+    (base / env.MOUNTED_HOME).write_text(json.dumps({
+        'profile': 'default', 'home': str(home), 'container': 'active', 'connection': 'other',
+        'binding': 'broker-binding' if broker else None, 'grant': grant,
+        **({} if broker else {'all_uses_tracked': True}),
+    }))
+
+    with pytest.raises(ValueError, match='original engine') as error:
+        profiles.runtime_links_to_restore(state, tmp_path / 'old')
+    assert f'jail stop --connection other {project}' in str(error.value)
+    option = '--confirm-original-engine' if broker else '--confirm-all-engines-stopped'
+    other_option = '--confirm-all-engines-stopped' if broker else '--confirm-original-engine'
+    assert f'{option} {project}' in str(error.value)
+    assert other_option not in str(error.value)
+
+
 def test_planted_remote_symlink_cannot_redirect_directory_creation(env, home, tmp_path):
     """Mandatory regression 2: a .claude/remote symlink used to make the host create directories outside the profile."""
     outside = tmp_path / 'outside'; outside.mkdir()
@@ -194,7 +265,6 @@ def test_interrupted_unlink_restores_the_runtime_link(env, home, tmp_path, monke
 
 
 def test_interrupt_leaving_a_committed_layout_keeps_the_directory(env, home, tmp_path, monkeypatch):
-    import contextlib
     import profiles
 
     rel = Path('.t3')
@@ -203,11 +273,7 @@ def test_interrupt_leaving_a_committed_layout_keeps_the_directory(env, home, tmp
     monkeypatch.setattr(profiles, 'runtime_links_to_restore', lambda *_: [(home, rel, expected)])
     switched = False
 
-    def interrupt_cleanup(stack):
+    with pytest.raises(KeyboardInterrupt), profiles.runtime_layout_for(tmp_path, tmp_path, lambda: switched):
+        switched = True
         raise KeyboardInterrupt
-
-    with contextlib.suppress(KeyboardInterrupt):
-        with profiles.runtime_layout_for(tmp_path, tmp_path, lambda: switched):
-            switched = True
-            monkeypatch.setattr(contextlib.ExitStack, 'pop_all', interrupt_cleanup)
     assert (home / rel).is_dir() and not (home / rel).is_symlink()

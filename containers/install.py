@@ -65,7 +65,9 @@ def clone_archive(repo, destination, commit):
     dest = Path(destination).absolute()
     dest.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.jail-clone-', dir=dest.parent) as stage:
-        subprocess.run(['git', 'clone', '--no-checkout', '--quiet', '--', repo, stage], check=True)
+        subprocess.run(
+            ['git', 'clone', '--no-checkout', '--quiet', '--origin', 'origin', '--', repo, stage], check=True
+        )
         subprocess.run(['git', '-C', stage, 'checkout', '--quiet', '--detach', commit], check=True)
         fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
@@ -96,8 +98,10 @@ def stage_controller(source, allow_dirty=False, *, expected_commit=None):
     git_dir, common, _, _ = checkout_head(source)
     record, objects = checkout_source(source), checkout_objects(common)
     commit = record['commit']
-    if expected_commit is not None and (commit != expected_commit or allow_dirty):
-        raise ValueError('archive installation requires committed source at the exact archive commit')
+    if expected_commit is not None:
+        if commit != expected_commit or allow_dirty:
+            raise ValueError('archive installation requires committed source at the exact archive commit')
+        record = {'path': str(source), 'branch': 'HEAD', 'commit': commit, 'url': None, 'upstream_branch': None}
     try:
         commit = mirror_git('rev-parse', '--verify', commit + '^{commit}', objects=objects)
     except ValueError as exc:

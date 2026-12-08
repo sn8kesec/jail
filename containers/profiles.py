@@ -341,27 +341,25 @@ def runtime_links_to_restore(state, target):
             record = jail_env.read_home_record(state, path.parent.name, path.name)
             if not record:
                 continue
-            try:
-                _, saved_project, _ = jail_env.saved_entry(path.parent / 'client_config')
-            except (OSError, ValueError):
-                saved_project = None
-            project = record.get('project') or saved_project
-            if pattern == jail_env.MOUNTED_HOME and not record.get('all_uses_tracked'):
-                command = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
-                legacy.append(f'{printable(command)} (state key {printable(path.parent.name)})')
+            project = str(jail_env.runtime_record_project(path, record) or 'PROJECT')
+            binding = record.get('binding')
+            confirm_all = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', project])
+            if pattern == jail_env.MOUNTED_HOME and not binding and not record.get('all_uses_tracked'):
+                legacy.append(f'{printable(confirm_all)} (state key {printable(path.parent.name)})')
                 continue
             if not record.get('container') and pattern == jail_env.MOUNTED_HOME:
                 continue
-            if pattern == jail_env.PENDING_HOME or record.get('binding'):
-                raise ValueError(
-                    'Stop the shared projects with jail stop before rolling back their profile directories'
-                )
             options = ['--connection', record['connection']] if record.get('connection') else []
-            command = shlex.join(['jail', 'stop', *options, *([str(project)] if project else [])])
+            command = shlex.join(['jail', 'stop', *options, project])
+            if binding:
+                confirm = shlex.join(['jail', 'stop', *options, '--confirm-original-engine', project])
+                raise ValueError(
+                    f'Stop the GitHub broker project on its original engine with {printable(command)} before '
+                    f'downgrading. If the engine address changed and the project is stopped, run {printable(confirm)}.'
+                )
             raise ValueError(
                 f'Stop the shared project on its original engine with {printable(command)} before downgrading. '
-                'After an interrupted stop, use --confirm-original-engine. If its engine changed, stop every copy '
-                'and run jail stop --confirm-all-engines-stopped for this project.'
+                f'If that engine can no longer be verified, stop every copy and run {printable(confirm_all)}.'
             )
         if legacy:
             raise ValueError(

@@ -41,6 +41,7 @@ import worktrees
 from install import controller_dir, current_name, image_for, installed, refuse_other_target
 from launcher import CODEX_LABEL, engine, engine_basic, limit_args, project_target
 from paths import (
+    container_name,
     project_state_key,
     checked_workspace,
     current_state_bind,
@@ -56,6 +57,7 @@ from paths import (
     outside_protected,
     overlaps,
     plain,
+    printable,
     recheck_mount_sources,
     refuse_legacy_containers,
     refuse_legacy_roots,
@@ -86,6 +88,7 @@ from profiles import (
     configure_claude,
     home_dir,
     host_config_lock,
+    in_profile,
     make_profile_dir,
     profile_runtime_link,
     open_dir,
@@ -484,6 +487,55 @@ def matches_home(info, record):
 def matches_home_mount(info, record):
     sources = [m.get('Source') for m in info.get('Mounts') or [] if m.get('Destination') == '/home/agent']
     return bool(len(sources) == 1 and sources[0] and current_state_bind(sources[0], Path(record['home'])))
+
+
+def runtime_record_project(path, record):
+    project = record.get('project')
+    if isinstance(project, str) and project:
+        return Path(project)
+    marker = path.parent / 'relay/project'
+    if marker.is_file() and not state_path_symlink(marker):
+        project = marker.read_text().rstrip('\n')
+        if project and names(Path(project))[0] == path.parent.name:
+            return Path(project)
+    with contextlib.suppress(ValueError, OSError):
+        return saved_entry(path.parent / 'client_config')[1]
+    return None
+
+
+def check_runtime_mount_migration(state, home):
+    """Keep legacy profile mount points until every shared container using them has stopped."""
+    if not any(
+        entry and stat.S_ISDIR(entry.st_mode)
+        for entry in (in_profile(home, '.t3'), in_profile(home, '.claude/remote/run'))
+    ):
+        return
+    for info in running_containers(backend()):
+        if matches_home_mount(info, {'home': str(home)}):
+            raise ValueError(f'Stop {container_name(info)} before migrating the profile home {home}')
+    broker_home = home.is_relative_to(state.parent.resolve() / BROKER_HOMES)
+    for pattern in (MOUNTED_HOME, PENDING_HOME, 'runtime-use-*.json'):
+        for path in sorted(state.glob('*/' + pattern)):
+            tag = path.parent.name
+            record = read_home_record(state, tag, path.name)
+            if not record:
+                continue
+            unknown_engines = (
+                pattern == MOUNTED_HOME and not record.get('binding') and not record.get('all_uses_tracked')
+            )
+            # The last recorded profile may be newer than a container the old controller forgot on another engine.
+            if record['home'] != str(home) and (broker_home or not unknown_engines):
+                continue
+            if not (unknown_engines or pattern == PENDING_HOME or record.get('container')):
+                continue
+            project = runtime_record_project(path, record)
+            where = f'project {project}' if project else f'the project with state key {tag}'
+            if unknown_engines:
+                command = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
+                raise ValueError(
+                    f'Stop {printable(where)} on every engine, then run {printable(command)} before migrating {home}'
+                )
+            raise ValueError(f'Stop {printable(where)} on its original engine before migrating the profile home {home}')
 
 
 def next_profile(project, state, profile=None):
@@ -964,7 +1016,13 @@ def confirm_stopped_connections(project, state):
         project_file = path.parent / 'project'
         if state_path_symlink(path) or state_path_symlink(project_file):
             raise ValueError(f'Cannot verify temporary session state in {path.parent}')
-        if not same_project(project_file.read_text().strip(), project):
+        try:
+            saved_project = project_file.read_text().strip()
+        except (FileNotFoundError, NotADirectoryError):
+            if not path.exists():
+                continue
+            raise ValueError(f'Temporary session state in {path.parent} is missing its project record') from None
+        if not same_project(saved_project, project):
             continue
         temporary_records.append(path)
         containers.extend((path.parent.name, path.parent.name + '-relay'))
@@ -1730,6 +1788,7 @@ def start_locked(
         raise ValueError(f'{name} is still running after the stop check; nothing was started')
     if existing:
         say(f'stopped the previous environment for {project}')
+    check_runtime_mount_migration(state, home)
     recheck_mount_sources(sources)
     for item in (files or {}).values():
         path = Path(item['source'])
