@@ -505,6 +505,8 @@ def runtime_record_project(path, record):
 
 def check_runtime_mount_migration(state, home):
     """Keep legacy profile mount points until every shared container using them has stopped."""
+    import policy
+
     if not any(
         entry and stat.S_ISDIR(entry.st_mode)
         for entry in (in_profile(home, '.t3'), in_profile(home, '.claude/remote/run'))
@@ -513,29 +515,49 @@ def check_runtime_mount_migration(state, home):
     for info in running_containers(backend()):
         if matches_home_mount(info, {'home': str(home)}):
             raise ValueError(f'Stop {container_name(info)} before migrating the profile home {home}')
+
+    def stop_every_copy(path, record):
+        project = runtime_record_project(path, record)
+        command = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
+        where = f'project {project}' if project else f'the project with state key {path.parent.name}'
+        raise ValueError(
+            f'Stop {printable(where)} on every engine, then run {printable(command)} before migrating {home}'
+        )
+
     broker_home = home.is_relative_to(state.parent.resolve() / BROKER_HOMES)
+    home_engines = {}
     for pattern in (MOUNTED_HOME, PENDING_HOME, 'runtime-use-*.json'):
         for path in sorted(state.glob('*/' + pattern)):
             tag = path.parent.name
             record = read_home_record(state, tag, path.name)
             if not record:
                 continue
+            recorded_engine = record.get('engine')
+            in_use = pattern == PENDING_HOME or record.get('container')
+            if in_use and isinstance(recorded_engine, str) and recorded_engine:
+                home_engines.setdefault(tag, set()).add(recorded_engine)
             unknown_engines = (
                 pattern == MOUNTED_HOME and not record.get('binding') and not record.get('all_uses_tracked')
             )
             # The last recorded profile may be newer than a container the old controller forgot on another engine.
             if record['home'] != str(home) and (broker_home or not unknown_engines):
                 continue
-            if not (unknown_engines or pattern == PENDING_HOME or record.get('container')):
+            if unknown_engines:
+                stop_every_copy(path, record)
+            if not in_use:
                 continue
             project = runtime_record_project(path, record)
             where = f'project {project}' if project else f'the project with state key {tag}'
-            if unknown_engines:
-                command = shlex.join(['jail', 'stop', '--confirm-all-engines-stopped', str(project or 'PROJECT')])
-                raise ValueError(
-                    f'Stop {printable(where)} on every engine, then run {printable(command)} before migrating {home}'
-                )
-            raise ValueError(f'Stop {printable(where)} on its original engine before migrating the profile home {home}')
+            options = ['--connection', record['connection']] if record.get('connection') else []
+            command = shlex.join(['jail', 'stop', *options, str(project or 'PROJECT')])
+            raise ValueError(
+                f'Stop {printable(where)} with {printable(command)} on its original engine before migrating {home}'
+            )
+
+    # Some earlier controllers recorded relay engines without recording the profile homes they mounted.
+    for relay in sorted(state.glob('*/relay')):
+        if policy.relay_engines(relay).keys() - home_engines.get(relay.parent.name, set()):
+            stop_every_copy(relay.parent / MOUNTED_HOME, {})
 
 
 def next_profile(project, state, profile=None):

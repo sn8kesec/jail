@@ -98,6 +98,38 @@ def test_runtime_migration_checks_records_from_other_engines(env, home, tmp_path
     assert (home / '.t3').is_dir()
 
 
+@pytest.mark.parametrize('home_engine', [None, 'other-engine', 'relay-engine'])
+def test_runtime_migration_checks_relay_engines_without_matching_home_records(
+    env, home, tmp_path, monkeypatch, home_engine
+):
+    import policy
+
+    state = tmp_path / 'env-projects'
+    project = tmp_path / 'relay-project'
+    base = state / env.names(project)[0]
+    relay = base / 'relay'
+    relay.mkdir(parents=True)
+    (relay / 'project').write_text(str(project) + '\n')
+    (relay / policy.ENGINES_NAME).write_text(json.dumps({'relay-engine': 'remote'}))
+    (home / '.t3').mkdir()
+    monkeypatch.setattr(env, 'running_containers', lambda _: [])
+    if home_engine:
+        (base / env.MOUNTED_HOME).write_text(json.dumps({
+            'profile': 'another',
+            'home': str(env.home_dir(state, 'another')),
+            'all_uses_tracked': True,
+            'container': 'active',
+            'engine': home_engine,
+        }))
+
+    if home_engine != 'relay-engine':
+        with pytest.raises(ValueError, match='confirm-all-engines-stopped .*relay-project'):
+            env.check_runtime_mount_migration(state, home)
+    else:
+        env.check_runtime_mount_migration(state, home)
+    assert (home / '.t3').is_dir()
+
+
 @pytest.mark.parametrize('broker', [False, True])
 def test_downgrade_gives_recovery_command_for_the_record_type(env, tmp_path, broker):
     import profiles

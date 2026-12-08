@@ -815,7 +815,7 @@ def test_ordinary_record_without_engine_identity_requires_full_inventory(world, 
     (world.base / world.env.MOUNTED_HOME).write_text(json.dumps(unnamed))
     world.env.remember_runtime_use(world.base, unnamed)
     world.env.stop(world.project, world.state)
-    with pytest.raises(ValueError, match='confirm-original-engine'):
+    with pytest.raises(ValueError, match='confirm-all-engines-stopped'):
         world.jail.launcher.rollback()
     with pytest.raises(ValueError, match='confirm-all-engines-stopped'):
         world.env.stop(world.project, world.state, confirm_original_engine=True)
