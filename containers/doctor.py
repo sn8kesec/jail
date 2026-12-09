@@ -21,6 +21,7 @@ from pathlib import Path
 
 import hosttools
 import plugins
+import wsl
 
 OK, FAIL, PENDING, NA = 'ok', 'fail', 'pending', 'n/a'
 
@@ -46,6 +47,10 @@ def runtime():
             if sys.version_info >= (3, 12)
             else (FAIL, f'{version}; Jail needs 3.12 or newer')
         )
+
+    def windows():
+        wsl.readiness()
+        return OK, 'Ubuntu 24.04 x64, WSL 2, systemd active, Windows interop and drive automount disabled'
 
     def podman():
         found, refused = hosttools.search('podman')
@@ -101,6 +106,8 @@ def runtime():
         )
 
     def image():
+        if wsl.release():
+            launcher.engine()
         tag = image_for('env', launcher.ROOT)
         if not launcher.backend().image_exists(tag):
             return FAIL, f'{tag[:19]} is missing; run jail setup'
@@ -117,6 +124,7 @@ def runtime():
 
     return [
         check('python', python),
+        *([check('WSL', windows)] if wsl.release() else []),
         check('podman', podman),
         check('user IDs', user_ids),
         check('podman machine', machine),
@@ -147,7 +155,7 @@ def state_roots():
         validate_state_root,
     )
     from engine import default_engine
-    from podman import connection_args, docker
+    from podman import podman_connection_args, docker
 
     validate_state_root()
     backend = default_engine(runner=docker)
@@ -171,7 +179,7 @@ def state_roots():
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 rows.append(str(exc))
     if roots:
-        podman = shlex.join(['podman', *connection_args()])
+        podman = shlex.join(['podman', *podman_connection_args()])
         rows.extend(
             [
                 'Custom state roots must be retired before Jail starts a project container.',

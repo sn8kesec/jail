@@ -55,6 +55,13 @@ def status(args):
         lines.append(f'               next start uses {chosen} (from config.toml, {source})')
     if info['running'] and info['network_mode'] == 'none':
         lines.append('network        none: no relay and no route out, so no model can be reached')
+    elif (
+        info['running']
+        and info['network_mode']
+        and info.get('network_mode_live')
+        and info['network_mode_live'] != info['network_mode']
+    ):
+        lines.append(f'network        {info["network_mode_live"]} (started {info["network_mode"]}; switched)')
     lines += image_lines(info['selected_image'])
     lines += worktrees.status_lines(info['worktrees'])
     lines += [
@@ -564,7 +571,15 @@ def seed(home, files):
 
 # ---- jail net, apps, remote, connect, codex --login ---------------------------------------------------
 
-NET = {'allow': 'allow', 'deny': 'deny', 'show': 'policy', 'blocked': 'blocked', 'log': 'log', 'drop': 'drop'}
+NET = {
+    'allow': 'allow',
+    'deny': 'deny',
+    'show': 'policy',
+    'blocked': 'blocked',
+    'log': 'log',
+    'drop': 'drop',
+    'mode': 'mode',
+}
 
 
 def net(args, policy_command):

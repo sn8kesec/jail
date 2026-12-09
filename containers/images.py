@@ -29,7 +29,7 @@ import imagediff
 import validate
 from install import VARIANTS, controller_dir, current_name, installed
 from paths import hold, launch_lock, printable, state_path_symlink
-from podman import connection_args, docker
+from podman import connection_args, podman_connection_args, docker
 from profiles import write_managed
 
 FILE = 'image.json'
@@ -211,7 +211,7 @@ def build_again(variant, name):
 
 
 def build_line(variant, image):
-    podman = shlex.join(['podman', *connection_args(), 'build'])
+    podman = shlex.join(['podman', *podman_connection_args(), 'build'])
     return f'{podman} --build-arg BASE="$({command("image", "base", variant)})" -t {image} .'
 
 

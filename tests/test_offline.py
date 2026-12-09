@@ -99,6 +99,7 @@ def test_a_shared_start_without_a_network_starts_no_relay(tmp_path, monkeypatch,
     assert agent[agent.index('--network') + 1] == network
     none = mode == 'none'
     assert any('agent-proxy' in str(w) for w in agent) != none
+    # Only an open start adds it, as a marker of that start; no session reads it any more (codex_session.enter).
     assert any(str(w).startswith('agent-proxy-open:') for w in agent) == (mode == 'open')
     words = {str(w).partition('=')[0] for w in agent}
     assert env.container_mode({'Config': {'Labels': dict(w.split('=', 1) for w in agent if str(w).startswith('io.jail') and '=' in w)}}) == mode
@@ -470,6 +471,42 @@ def test_status_names_the_mode(jail, monkeypatch, world, project, capsys, mode):
     monkeypatch.setattr(jail.jail_env, 'inspect', lambda n: {**(real(n) or {}), 'State': {'Running': False}})
     command(jail, monkeypatch, 'status', project)
     assert 'no model' not in capsys.readouterr().out
+
+
+def test_status_and_net_show_name_a_switched_mode(jail, monkeypatch, world, project, capsys):
+    """jail net mode changes the compiled policy only: the label and the start record keep the started mode."""
+    write('relay')
+    world.started('relay')
+    world.up.add(world.relay)
+    command(jail, monkeypatch, 'status', project)
+    assert 'switched' not in capsys.readouterr().out
+    jail.policy.publish(world.folder, project, profile='w', mode='open')
+    command(jail, monkeypatch, 'status', project)
+    assert 'network        open (started relay; switched)' in capsys.readouterr().out
+    command(jail, monkeypatch, 'status', '--json', project)
+    data = json.loads(capsys.readouterr().out)
+    assert (data['network_mode'], data['network_mode_live']) == ('relay', 'open')
+    command(jail, monkeypatch, 'net', 'show', '--project', project)
+    assert capsys.readouterr().out.startswith(
+        '# shared container, profile w, network mode open (started in relay; next start uses relay)\nany public hostname:443')
+    command(jail, monkeypatch, 'net', 'show', '--json', '--project', project)
+    shown = json.loads(capsys.readouterr().out)['relays'][0]
+    assert (shown['mode'], shown['started'], shown['next_start']) == ('open', 'relay', 'relay')
+    jail.policy.publish(world.folder, project, profile='w', mode='relay')
+    command(jail, monkeypatch, 'net', 'show', '--json', '--project', project)
+    assert 'started' not in json.loads(capsys.readouterr().out)['relays'][0]
+
+
+def test_status_does_not_report_a_switch_without_a_mode_label(jail, monkeypatch, world, project, capsys):
+    write('relay')
+    world.started('relay')
+    del world.modes[world.name]
+    world.up.add(world.relay)
+    command(jail, monkeypatch, 'status', project)
+    assert 'switched' not in capsys.readouterr().out
+    command(jail, monkeypatch, 'status', '--json', project)
+    data = json.loads(capsys.readouterr().out)
+    assert (data['network_mode'], data['network_mode_live']) == (None, 'relay')
 
 
 def test_doctor_expects_no_relay(jail, world, monkeypatch):

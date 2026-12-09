@@ -15,8 +15,9 @@ import stat
 import unicodedata
 from pathlib import Path
 
+import wsl
 from engine import EngineCommandError
-from podman import connection_args
+from podman import connection_args, podman_connection_args
 
 
 # Container paths a project cannot also be mounted over; such projects open at /workspace instead.
@@ -454,7 +455,7 @@ def legacy_containers(infos):
 def retire_project_hint(name, project=None):
     connection = connection_args()
     stop = shlex.join(['jail', 'stop', *connection])
-    podman = shlex.join(['podman', *connection])
+    podman = shlex.join(['podman', *podman_connection_args()])
     target = shlex.quote(str(project)) if project is not None else '<project>'
     return (
         f'{stop} {target}, or {podman} rm -f {name} {name}-ssh {name}-relay {name}-github, '
@@ -558,6 +559,7 @@ def launch_gate(sources, engine, *, replacing=None):
 
 
 def mount_source_identity(what, path):
+    wsl.native(path, what)
     info = path.lstat()
     if what != 'Configuration input' and stat.S_ISDIR(info.st_mode):
         return info.st_dev, info.st_ino
@@ -586,6 +588,7 @@ def recheck_mount_sources(sources, *, previous=None):
             raise ValueError(
                 f'{what} {p} now leads to {p.resolve()}: it changed after Jail checked it; nothing was started'
             )
+        wsl.native(p, what)
         outside_protected(p, what)
         outside_credentials(p, what)
         if what in ('Project', 'Worktree') and not p.is_dir():
@@ -634,6 +637,7 @@ def checked_workspace(path):
     home = Path.home().resolve()
     if p == Path(p.anchor) or p == home:
         raise ValueError('Select a project subdirectory, not a filesystem root or home directory')
+    wsl.native(p, 'Project', tree=True)
     outside_protected(p)
     outside_credentials(p)
 
@@ -709,6 +713,7 @@ def checked_workspace(path):
 
 def mount(source, destination, readonly=False, *, resolve_source=True):
     p = plain(source) if resolve_source else Path(source)
+    wsl.native(p, 'Mount source', tree=True)
     if any(x in str(p) for x in (',', '\n', '\r')):
         raise ValueError('Unsupported mount separator')
     return ['--mount', f'type=bind,src={p},dst={destination}' + (',ro' if readonly else '')]

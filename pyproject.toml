@@ -1,6 +1,6 @@
 [project]
 name = "jail-containers"
-version = "0.2.0"
+version = "0.2.1"
 description = "Podman environments and local quality-of-life helpers for native coding agents"
 requires-python = ">=3.12"
 license = "MIT"

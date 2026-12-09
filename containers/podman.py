@@ -15,6 +15,7 @@ from contextvars import ContextVar
 
 import hosttools
 import uuid
+import wsl
 
 
 WANTED_IDS = 65536  # image files can belong to any user up to nobody (65534)
@@ -157,6 +158,8 @@ def engine_operation():
 
 def command_prefix():
     """Executable and connection flags for the active Podman route."""
+    if wsl.local_route():
+        return [hosttools.find('podman'), '--remote=false']
     return [hosttools.find('podman'), *(fixed_route(docker) or connection_args())]
 
 
@@ -208,7 +211,8 @@ def default_route(run):
 def docker(*args, capture=True, check=True, timeout=120):
     # Compatibility function for the extracted optional SSH helper; always Podman.
     words = list(map(str, args))
-    if words[:1] == ['machine'] or words[:2] == ['system', 'connection']:  # about the routes, not on one
+    if not wsl.release() and (words[:1] == ['machine'] or words[:2] == ['system', 'connection']):
+        # These commands describe the available routes without selecting one.
         prefix = [hosttools.find('podman'), *connection_args()]
     else:
         prefix = command_prefix()
@@ -225,8 +229,14 @@ def docker(*args, capture=True, check=True, timeout=120):
 
 
 def connection_args():
+    if wsl.local_route():
+        return []
     connection = os.environ.get('JAIL_PODMAN_CONNECTION')
     return ['--connection', connection] if connection else []
+
+
+def podman_connection_args():
+    return ['--remote=false'] if wsl.local_route() else connection_args()
 
 
 def broker_engine(run):
@@ -403,9 +413,12 @@ def check_engine_info(info, *, check_ids=True):
     # Jail's isolation assumes rootless Podman: container root maps to your user, not to root.
     security = host.get('security')
     if not isinstance(security, dict) or security.get('rootless') is not True:
+        if wsl.release():
+            raise ValueError('Run Jail and Podman as the normal Ubuntu user. Jail on WSL requires rootless Podman.')
         raise ValueError(
             'Jail requires rootless Podman. On a Mac: podman machine stop && podman machine set --rootful=false && podman machine start'
         )
+    wsl.engine(info)
     if check_ids:
         ok, detail = check_id_mappings(host.get('idMappings'))
         if not ok:

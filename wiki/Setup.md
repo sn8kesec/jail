@@ -110,7 +110,27 @@ sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1 &&
 
 ### Windows 11 and WSL 2
 
-Windows is not supported yet, and Jail has no Windows command. Two read-only helpers check a machine ahead of that. From a Jail checkout, `scripts/jail.ps1` prints a report about a project folder, the installed WSL distributions, and `%USERPROFILE%\.ssh`; it changes nothing. It does not start WSL or contact a server, so it reports a network or WSL path without looking at it. `containers/windows.py` then explains the report with any Python 3.12 or newer:
+WSL 2 is best effort. The terminal setup under qualification runs Linux Jail and local rootless Podman in an Ubuntu 24.04 distribution on Windows 11 x64. Open Ubuntu in Windows Terminal as your normal Linux user. Confirm that `Ubuntu-24.04` appears with version 2 in `wsl --list --verbose` on Windows. The setup expects WSL's NAT network. [WSL installation](https://learn.microsoft.com/en-us/windows/wsl/install) · [WSL networking](https://learn.microsoft.com/en-us/windows/wsl/networking)
+
+Set these options in the dedicated distribution's `/etc/wsl.conf`. Merge the settings into any sections already present.
+
+```ini
+[boot]
+systemd=true
+
+[automount]
+enabled=false
+
+[interop]
+enabled=false
+appendWindowsPath=false
+```
+
+From Windows, run `wsl --terminate Ubuntu-24.04` and reopen the distribution. Run the normal Linux installer from a checkout under your Linux home, then run `jail doctor`. The installer can add Ubuntu's `openssh-client` package. Jail checks the effective configuration before starting a session. WSL can share an interop handler across distributions, so stop other distributions using Windows interop if Jail reports the handler is still enabled. Keep Podman in Ubuntu and clear any Podman connection overrides. [WSL configuration](https://learn.microsoft.com/en-us/windows/wsl/wsl-config) · [WSL interop internals](https://github.com/microsoft/WSL/blob/master/doc/docs/technical-documentation/interop.md)
+
+Keep the project, worktrees, inputs and Jail state on the distribution's Linux filesystem. Jail refuses Windows-backed mounts such as `/mnt/c`, including drives mounted under another name. Use profiles provisioned from inside Jail. Windows-native launch and desktop SSH registration are outside this setup. Codex's browser login uses port 1455 on WSL loopback. A Windows browser needs NAT localhost forwarding and a free port, and real Windows browser sign-in is still unverified.
+
+Two read-only helpers inspect the Windows host. From a Jail checkout, `scripts/jail.ps1` prints a report about a project folder, the installed WSL distributions, and `%USERPROFILE%\.ssh`; it changes nothing. It does not start WSL or contact a server, so it reports a network or WSL path without looking at it. `containers/windows.py` then explains the report with any Python 3.12 or newer:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\jail.ps1 -Project C:\src\app -Distro Ubuntu-24.04 > report.json

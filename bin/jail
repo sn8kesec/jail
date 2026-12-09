@@ -18,19 +18,40 @@ PATH="${clean:-/usr/bin:/bin}"  # never empty: an empty PATH searches the curren
 export PATH
 # Only these folders, or an absolute JAIL_PYTHON: even a version probe runs a candidate's .pth files, so no name is
 # looked up on PATH, where a project's own folder may be. Desktop apps run this with a minimal PATH; pick 3.12+.
+jail_wsl=0
+if [ -r /proc/sys/kernel/osrelease ] && IFS= read -r jail_kernel < /proc/sys/kernel/osrelease; then
+  case "$jail_kernel" in *[Mm]icrosoft*) jail_wsl=1 ;; esac
+fi
+if [ "$jail_wsl" = 1 ]; then
+  jail_root_mount="$(/usr/bin/findmnt -krno ID,FSTYPE -T / 2>/dev/null)" || jail_root_mount=
+  case "$jail_root_mount" in *' ext4') ;; *) jail_root_mount= ;; esac
+fi
 usable() {  # never one in the active virtual or conda environment, which may be a project's
   case "$1" in "$venv"/*|"$conda"/*) return 1 ;; /*) ;; *) return 1 ;; esac
-  [ -f "$1" ] && [ -x "$1" ] && "$1" -I -c 'import sys;sys.exit(sys.version_info<(3,12))' 2>/dev/null
+  python_path="$1"
+  if [ "$jail_wsl" = 1 ]; then
+    [ -n "$jail_root_mount" ] || return 1
+    python_path="$(/usr/bin/readlink -f -- "$1" 2>/dev/null)" || return 1
+    case "$python_path" in "$venv"/*|"$conda"/*) return 1 ;; /*) ;; *) return 1 ;; esac
+    python_mount="$(/usr/bin/findmnt -krno ID,FSTYPE -T "$python_path" 2>/dev/null)" || return 1
+    [ "$python_mount" = "$jail_root_mount" ] || return 1
+  fi
+  [ -f "$python_path" ] && [ -x "$python_path" ] &&
+    "$python_path" -I -c 'import sys;sys.exit(sys.version_info<(3,12))' 2>/dev/null
 }
 PYTHON=
 if [ -n "${JAIL_PYTHON:-}" ]; then
   if ! usable "$JAIL_PYTHON"; then
+    if [ "$jail_wsl" = 1 ]; then
+      echo "jail: use an absolute path to Python 3.12+ on the WSL distribution filesystem, outside any active virtual environment" >&2
+      exit 1
+    fi
     echo "jail: JAIL_PYTHON must be the absolute path of a Python 3.12 or newer, outside the active virtual or conda environment: $JAIL_PYTHON" >&2; exit 1
   fi
-  PYTHON="$JAIL_PYTHON"
+  PYTHON="$python_path"
 else
   for candidate in /opt/homebrew/bin/python3.12 /opt/homebrew/bin/python3 /usr/local/bin/python3.12 /usr/local/bin/python3 /usr/bin/python3 /usr/bin/python3.15 /usr/bin/python3.14 /usr/bin/python3.13 /usr/bin/python3.12 "${HOME:-}/.local/bin/python3.12"; do
-    if usable "$candidate"; then PYTHON="$candidate"; break; fi
+    if usable "$candidate"; then PYTHON="$python_path"; break; fi
   done
 fi
 if [ -z "$PYTHON" ]; then
@@ -44,4 +65,11 @@ if [ -z "$PYTHON" ]; then
 fi
 # -I: isolated, so Python never imports a module from the folder you run this in (it may be a project).
 ROOT="$("$PYTHON" -I -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve().parents[1])' "$0")"
+if [ "$jail_wsl" = 1 ]; then
+  jail_controller_mount="$(/usr/bin/findmnt -krno ID,FSTYPE -T "$ROOT/containers/launcher.py" 2>/dev/null)" || jail_controller_mount=
+  if [ "$jail_controller_mount" != "$jail_root_mount" ]; then
+    echo "jail: keep the controller on the WSL distribution filesystem" >&2
+    exit 1
+  fi
+fi
 exec "$PYTHON" -E -s "$ROOT/containers/launcher.py" "$@"

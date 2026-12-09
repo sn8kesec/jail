@@ -100,6 +100,7 @@ def host_tools(hermetic_environment, monkeypatch):
     module = importlib.import_module('hosttools')
     monkeypatch.setattr(module, 'TRUSTED', ())
     monkeypatch.setattr(module, '_selected', set())
+    monkeypatch.setattr(importlib.import_module('wsl'), 'release', lambda: '')
     return module
 
 

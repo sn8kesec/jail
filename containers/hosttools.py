@@ -12,6 +12,8 @@ import os
 import shutil
 from pathlib import Path
 
+import wsl
+
 TRUSTED = ('/opt/homebrew/bin', '/usr/local/bin', '/opt/podman/bin', '/usr/bin', '/bin')
 _selected = set()  # this command's project, which may not be registered yet
 
@@ -103,8 +105,12 @@ def search(name):
     target, so a saved one survives a package upgrade."""
     folders, refused = agent_folders(), []
     for folder in dict.fromkeys((*TRUSTED, *path_folders())):
+        if not wsl.tool(folder):
+            continue
         found = shutil.which(name, path=folder)
         if not found:
+            continue
+        if not wsl.tool(found):
             continue
         project = agent_folder(found, folders)
         if project is None:
@@ -130,12 +136,20 @@ def safe_path():
     folders, kept = agent_folders(), []
     for folder in dict.fromkeys((*TRUSTED, *path_folders())):
         with contextlib.suppress(OSError):
-            if agent_folder(Path(folder) / '..', folders) is None:  # '..' looks in the folder itself
+            # '..' looks in the folder itself.
+            if wsl.tool(folder) and agent_folder(Path(folder) / '..', folders) is None:
                 kept.append(folder)
+    if not kept and wsl.release():
+        raise ValueError('No host program folders are on the WSL distribution filesystem')
     return os.pathsep.join(kept) or '/usr/bin:/bin'  # never empty: an empty PATH searches the current folder
 
 
 def start(project=None):
     """Before a command runs its first host program."""
+    if wsl.release():
+        from paths import config_dir, data_dir
+
+        wsl.native(data_dir(), 'Jail state')
+        wsl.native(config_dir(), 'Jail configuration')
     select(project)
     os.environ['PATH'] = safe_path()

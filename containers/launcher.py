@@ -35,6 +35,7 @@ from engine import EngineCommandError, default_engine  # noqa: E402
 import hosttools  # noqa: E402
 import plugins  # noqa: E402
 import validate  # noqa: E402
+import wsl  # noqa: E402
 from install import (  # noqa: E402
     GIT_UPSTREAM_REMEDY,
     IMAGES,
@@ -128,6 +129,7 @@ def engine_basic():
 
 
 def engine():
+    wsl.readiness()
     backend().check_ready(check_ids=True)
 
 
@@ -303,6 +305,7 @@ def plan(
         # Only the two files session.py seeds a profile from, never the folder: a settings folder such as ~/.claude
         # also holds sign-ins.
         folder = plain(settings)
+        wsl.native(folder, 'Settings folder')
         outside_protected(folder, 'Settings folder')
         outside_credentials(folder, 'Settings folder')
         if not folder.is_dir():
@@ -311,6 +314,7 @@ def plan(
         if not seeds:
             raise ValueError(f'{folder} has no {" or ".join(SEED_FILES)} to seed the profile from')
         for name in seeds:
+            wsl.native(folder / name, 'Configuration input')
             mounts.append(
                 {
                     'type': 'bind',
@@ -322,6 +326,7 @@ def plan(
     for p, target in ((provider_env, '/run/provider-env.json'), (ca, '/run/operator-ca.pem')):
         if p:
             p = plain(p)
+            wsl.native(p, 'Configuration input')
             outside_protected(p, 'Configuration input')
             outside_credentials(p, 'Configuration input')
             if not p.is_file():
@@ -838,6 +843,8 @@ def staged_setup(args):
             raise ValueError('--from-commit needs a checkout; specify it with --from')
         if not re.fullmatch(r'[0-9a-f]{40}', pin):
             raise ValueError('--from-commit needs a full 40-character commit ID')
+    if source:
+        wsl.native(source, 'Jail checkout')
     podman_machine()
     harden_podman_machine_subids()
     with install_lock(), engine_operation():
@@ -1362,7 +1369,6 @@ def main():
     build.add_argument('--target', choices=VARIANTS, default='env', help='the official image to build (default: env)')
     build.add_argument('--connection')
     run = sub.add_parser('run', prog='jail')  # internal: reached only through the tool verbs
-    run.add_argument('tool', choices=TOOLS)
     run.add_argument('project', nargs='?', default='.')
     run.add_argument(
         '--network',
@@ -1488,15 +1494,18 @@ def main():
     again.add_argument('--yes', action='store_true', help='accept the plan; worktrees only as named by --worktree')
     again.add_argument('--into', help=argparse.SUPPRESS)  # refused with the reason
     again.add_argument('--connection')
-    net = sub.add_parser('net', help="the relay's network rules for a project (allow, deny, show, blocked, log, drop)")
+    net = sub.add_parser(
+        'net', help="the relay's network rules for a project (allow, deny, show, blocked, log, drop, mode)"
+    )
     net_sub = net.add_subparsers(dest='net_action', required=True)
     for name, text in (
         ('allow', 'allow a preset or host:port'),
         ('deny', 'deny a preset or host:port; wins over presets and grants'),
         ('show', 'the destinations the relay allows'),
         ('blocked', 'destinations it refused recently'),
-        ('log', 'connections allowed in open mode'),
+        ('log', 'tunnels admitted in open mode, and the mode each relay reads'),
         ('drop', 'forget the saved rules of one subdomain suffix, such as *.example.org'),
+        ('mode', "switch the running shared container's relay between relay and open, until its next start"),
     ):
         sp = net_sub.add_parser(name, help=text)
         if name in ('allow', 'deny'):
@@ -1514,10 +1523,17 @@ def main():
             sp.add_argument('--for', dest='duration', help='temporary grant, such as 30m, 2h or 1d')
         if name == 'deny':
             sp.add_argument('--remove', action='store_true', help='remove a deny instead of adding one')
+        if name == 'mode':
+            sp.add_argument('mode', nargs='?', metavar='open|relay', help='without it: the started, live and next mode')
+            sp.add_argument('--yes', action='store_true', help='switch to open mode without asking')
         if name in ('show', 'blocked', 'log'):
             sp.add_argument('--json', action='store_true')
         sp.add_argument('--project', default='.')
         sp.add_argument('--connection')
+    search = sub.add_parser('search', help='EXPERIMENTAL: an approved, query-only search broker with fake results')
+    search.add_argument('search_action', choices=('on', 'off', 'status', 'serve', 'log'))
+    search.add_argument('--project', default='.')
+    search.add_argument('--connection')
     apps = sub.add_parser('apps', help='connect the project to Claude Desktop and the ChatGPT app, or disconnect it')
     apps.add_argument('apps_action', choices=('on', 'off'))
     apps.add_argument('project', nargs='?', default='.')
@@ -1548,7 +1564,10 @@ def main():
     if words and not words[0].startswith('-') and (words[0] == 'run' or words[0] not in {*sub.choices, *TOOLS}):
         p.error(f"unknown command '{words[0]}'; jail --help lists them")  # run is internal: the tools' shorthand
     if words and words[0] in TOOLS:
-        words = ['run', *words]
+        # Early Python 3.12 argparse skips an optional project after a tool positional and a flag.
+        run.prog = f'jail {words[0]}'
+        run.set_defaults(tool=words[0])
+        words = ['run', *words[1:]]
     split = words.index('--') if '--' in words else len(words)
     args = p.parse_args(words[:split])
     arguments = words[split + 1 :] if split < len(words) else []
@@ -1558,6 +1577,7 @@ def main():
         p.error('jail plugin native does not take arguments after --')
     if getattr(args, 'connection', None):
         os.environ['JAIL_PODMAN_CONNECTION'] = args.connection
+    wsl.native(ROOT, 'Jail controller')
     hosttools.start(getattr(args, 'project', None))
     # Commands never re-point the installed links at a checkout: updating is an explicit jail setup.
     if not installed(ROOT) and args.action not in ('setup',) and not getattr(args, 'dry_run', False):
@@ -1586,6 +1606,10 @@ def main():
         return plugins.command(args)
     if args.action in ('status', 'profile', 'image', 'apps', 'remote', 'connect'):
         return getattr(cli, args.action)(args)
+    if args.action == 'search':
+        import search_broker
+
+        return search_broker.command(args)
     if args.action == 'worktree':
         import worktrees
 

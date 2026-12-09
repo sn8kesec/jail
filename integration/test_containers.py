@@ -1,4 +1,5 @@
 """Real rootless-Podman checks of Jail's isolation. See integration/conftest.py for how to run them."""
+import itertools
 import json
 import os
 import subprocess
@@ -542,7 +543,19 @@ def test_the_connection_log_outlives_shared_and_temporary_relays(network_profile
     files = list((Path.home() / '.local/share/jail/net-logs' / n['tag']).iterdir())
     assert len(files) == 2 and all(f.stat().st_mode & 0o077 == 0 for f in files), files
     raw = [json.loads(line) for f in files for line in f.read_text().splitlines()]
-    assert all(set(r) <= {'event', 'tunnel', 'time', 'host', 'port', 'bytes_in', 'bytes_out'} for r in raw), raw
+    check_raw_log(raw)
+    assert {r['mode'] for r in raw if r['event'] == 'mode'} == {'open'}, raw  # each relay's first row: its start mode
+
+
+RAW_FIELDS = {'open': {'event', 'tunnel', 'time', 'host', 'port'},
+              'close': {'event', 'tunnel', 'time', 'host', 'port', 'bytes_in', 'bytes_out'},
+              'mode': {'time', 'event', 'mode', 'policy'}}
+
+
+def check_raw_log(raw):
+    """Metadata only, with exactly the fields of each kind of row."""
+    for r in raw:
+        assert set(r) == RAW_FIELDS.get(r.get('event')), r
 
 
 def id_maps(container):
@@ -596,6 +609,87 @@ def test_a_refresh_keeps_a_temporary_runs_narrower_mode(network_profile):
             holder.kill()
             holder.communicate(timeout=5)
         run('jail', 'net', 'deny', '--remove', 'api.anthropic.com', '--project', str(project), check=True)
+
+
+def test_a_running_relay_switches_to_open_mode_and_back_without_a_restart(network_profile):
+    """jail net mode changes only the running relay's policy: sessions that run on keep running and get the new mode,
+    tunnels admitted in open mode are logged and revoked by the switch back, and the next start uses the profile's
+    mode again."""
+    project, n, set_mode = network_profile
+    set_mode('relay', hosts=[ALLOWED_HOST])
+    start_shared(project)
+    before = running(n)
+    assert in_jail(project, 'proxy', DENIED_HOST, '443')['status'] == 403
+    for folder in ('a', 'b'):
+        (project / folder).mkdir()
+    url = f'https://{DENIED_HOST}/'
+    session = subprocess.Popen(  # one session from before the switch, which holds a tunnel admitted in relay mode
+        ['jail', 'exec', str(project), '--', 'sh', '-c',
+         f'python3 .jail-probe.py hold-public {ALLOWED_HOST} a & '
+         'while [ ! -e a/.fetch ]; do sleep 0.2; done; '
+         f'python3 .jail-probe.py fetch {url} > a/fetch.json; python3 .jail-probe.py node-fetch {url} > a/node.json; '
+         'touch a/.fetched; wait'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    holder = None
+    try:
+        wait_file(project / 'a/.alive', session, 'the relay-mode tunnel never opened')
+        switched = run('jail', 'net', 'mode', 'open', '--yes', '--project', str(project), timeout=120)
+        assert switched.returncode == 0, switched.stderr
+        assert relay_policy_mode(project) == 'open'
+        assert in_jail(project, 'proxy', DENIED_HOST, '443')['status'] == 200
+        assert in_jail(project, 'fetch', url)['ok']
+        wait_until(lambda: any(r['event'] == 'open' and r.get('host') == DENIED_HOST for r in net_rows(project, 'log')),
+                   'the open-mode tunnel was not logged')
+        (project / 'a/.fetch').touch()
+        wait_file(project / 'a/.fetched', session, 'the running session did not fetch')
+        for name in ('fetch.json', 'node.json'):
+            result = json.loads((project / 'a' / name).read_text())
+            assert result['ok'], (name, result)
+
+        opened = {r['tunnel'] for r in net_rows(project, 'log') if r['event'] == 'open'}
+        holder = subprocess.Popen(['jail', 'exec', str(project), '--', 'python3', '.jail-probe.py', 'hold-public',
+                                   DENIED_HOST, 'b'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        wait_file(project / 'b/.alive', holder, 'the open-mode tunnel never opened')
+        switched = run('jail', 'net', 'mode', 'relay', '--project', str(project), timeout=120)
+        assert switched.returncode == 0, switched.stderr
+        wait_until(lambda: in_jail(project, 'proxy', DENIED_HOST, '443')['status'] == 403, 'relay mode did not return')
+        wait_until(lambda: any((r['host'], r['reason']) == (DENIED_HOST, 'revoked') for r in net_rows(project, 'blocked')),
+                   'the relay did not revoke the open-mode tunnel')
+        rows = net_rows(project, 'log')
+        held = {r['tunnel'] for r in rows if r['event'] == 'open' and r['host'] == DENIED_HOST} - opened
+        assert len(held) == 1, rows
+        # The relay records the revocation before it writes the close row.
+        wait_until(lambda: any(r['event'] == 'close' and r['tunnel'] in held for r in net_rows(project, 'log')),
+                   'the revoked tunnel has no close row')
+        rows = net_rows(project, 'log')
+        # The relay writes a row for each policy file it reads, so one mode can repeat.
+        modes = [mode for mode, _ in itertools.groupby(r['mode'] for r in rows if r['event'] == 'mode')]
+        assert modes[-3:] == ['relay', 'open', 'relay'], rows
+        assert not any(r['event'] != 'mode' and r['host'] == ALLOWED_HOST for r in rows), rows  # admitted in relay mode
+        (project / 'b/.revoked').touch()
+        out, err = holder.communicate(timeout=60)
+        assert parse_probe(subprocess.CompletedProcess(holder.args, holder.returncode, out, err))['closed']
+
+        # A public server closes an idle tunnel on its own, so only the relay's record says it left this one open.
+        assert not any((r['host'], r['reason']) == (ALLOWED_HOST, 'revoked') for r in net_rows(project, 'blocked'))
+        (project / 'a/.revoked').touch()
+        out, err = session.communicate(timeout=60)
+        assert session.returncode == 0, (out, err)
+        assert running(n) == before, 'a container was restarted'
+        log = Path.home() / '.local/share/jail/net-logs' / n['tag'] / 'shared.jsonl'
+        check_raw_log([json.loads(line) for line in log.read_text().splitlines()])
+    finally:
+        for folder in ('a', 'b'):
+            (project / folder / '.fetch').touch()
+            (project / folder / '.revoked').touch()
+        for process in (session, holder):
+            if process and process.poll() is None:
+                process.kill()
+                process.communicate(timeout=5)
+    run('jail', 'stop', str(project), check=True)
+    start_shared(project)
+    assert relay_policy_mode(project) == 'relay'
+    assert 'switched' not in run('jail', 'net', 'mode', '--project', str(project), check=True).stdout
 
 
 def test_changing_the_profiles_mode_replaces_the_shared_container(network_profile):

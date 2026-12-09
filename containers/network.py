@@ -1,9 +1,10 @@
-"""Network commands: jail net allow, deny, show, blocked and log, and where each project's relay policy lives."""
+"""Network commands: jail net allow, deny, show, blocked, log and mode, and where each project's relay policy lives."""
 
 from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -316,6 +317,8 @@ def policy_command(args):
         return show(project, args.json)
     if args.action == 'log':
         return log(project, args.json)
+    if args.action == 'mode':
+        return switch_mode(project, args.mode, args.yes)
     return blocked(project, args.json)
 
 
@@ -525,6 +528,23 @@ def is_strict(compiled):
     return bool(compiled.get('strict')) and compiled['mode'] != 'open'
 
 
+def switched(project, kind, mode):
+    """{'started': mode, 'next_start': mode} for a running shared relay that jail net mode switched, else {}."""
+    import config
+    import jail_env
+
+    if kind != 'shared container' or mode == 'none':
+        return {}
+    state = Path(jail_env.DEFAULT_STATE)
+    name = jail_env.names(project)[1]
+    started = jail_env.container_mode(jail_env.inspect(name)) or jail_env.started_mode(project, state)[0]
+    if started == mode:
+        return {}
+    import cli
+
+    return {'started': started, 'next_start': config.network_mode(cli.project_profile(project))}
+
+
 def show(project, as_json=False):
     import policy as relay_policy
 
@@ -533,15 +553,26 @@ def show(project, as_json=False):
     rows = [(k, p, [marked(d, flagged) for d in dests], m, r, s) for k, p, dests, m, r, s in rows]
     if as_json:
         relays = [
-            {'relay': k, 'profile': p, 'mode': m, 'strict': s, 'destinations': d, 'refuses_all': r}
+            {
+                'relay': k,
+                'profile': p,
+                'mode': m,
+                **switched(project, k, m),
+                'strict': s,
+                'destinations': d,
+                'refuses_all': r,
+            }
             for k, p, d, m, r, s in rows
         ]
         print(json.dumps({'destinations': rows[0][2], 'denies': denies, 'relays': relays}, indent=2))
         return 0
     now = time.time()
     for kind, profile, destinations, mode, refuses, strict in rows:
-        if len(rows) > 1 or kind.startswith('next') or mode != 'relay' or strict:
+        change = switched(project, kind, mode)
+        if len(rows) > 1 or kind.startswith('next') or mode != 'relay' or strict or change:
             detail = f', network mode {mode}' + (', strict: no saved grants or project hosts' if strict else '')
+            if change:
+                detail += f' (started in {change["started"]}; next start uses {change["next_start"]})'
             print(f'# {kind}' + (f', profile {profile}' if profile else '') + detail)
         if refuses:
             print('refuses all traffic: it is from an earlier Jail and cannot deny subdomains; stop it and start again')
@@ -624,7 +655,8 @@ def blocked(project, as_json=False):
 
 
 def log(project, as_json=False):
-    """Connections the project's open-mode relays allowed, oldest first, from the log files they leave on the host."""
+    """Tunnels the project's relays admitted in open mode, and their mode rows, oldest first, from the log files
+    they leave on the host."""
     import policy as relay_policy
 
     folder = relay_policy.log_dir(project)
@@ -639,28 +671,40 @@ def log(project, as_json=False):
                 row = json.loads(line)
             except ValueError:
                 continue
-            counts = ('bytes_in', 'bytes_out') if isinstance(row, dict) and row.get('event') == 'close' else ()
+            if not isinstance(row, dict):
+                continue
+            counts = ('bytes_in', 'bytes_out') if row.get('event') == 'close' else ()
             # A relay writes these, so anything else isn't shown: only these fields, of these types, reach the terminal.
-            if (
-                isinstance(row, dict)
-                and row.get('event') in ('open', 'close')
+            if row.get('event') == 'mode' and row.get('mode') in ('relay', 'open') and type(row.get('time')) is int:
+                fields = ('time', 'event', 'mode')
+            elif (
+                row.get('event') in ('open', 'close')
                 and re.fullmatch(r'[0-9a-f]{12}', str(row.get('tunnel', '')))
                 and re.fullmatch(r'[a-z0-9.-]{1,253}', str(row.get('host', '')))
                 and all(type(row.get(k)) is int for k in ('time', 'port', *counts))
             ):
-                # Each relay's own order holds, also when the clock was set back between two rows.
-                latest = max(latest, row['time'])
-                shown = {k: row[k] for k in ('time', 'event', 'tunnel', 'host', 'port', *counts)} | {'relay': relay}
-                rows.append((latest, shown))
+                fields = ('time', 'event', 'tunnel', 'host', 'port', *counts)
+            else:
+                continue
+            # Each relay's own order holds, also when the clock was set back between two rows.
+            latest = max(latest, row['time'])
+            rows.append((latest, {k: row[k] for k in fields} | {'relay': relay}))
     rows = [row for _, row in sorted(rows, key=lambda r: r[0])]
     if as_json:
         print(json.dumps(rows, indent=2))
         return 0
     if not rows:
-        print('jail: no logged connections; only open mode logs them', file=sys.stderr)
+        print(
+            'jail: no logged connections; a tunnel is logged when the relay admits it in open mode, and its close row '
+            'follows even after a switch back',
+            file=sys.stderr,
+        )
         return 0
     for r in rows:
         when = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(r['time']))
+        if r['event'] == 'mode':
+            print(f'{when}  mode   {r["mode"]}  ({r["relay"]})')
+            continue
         counts = f'  received {r["bytes_in"]}, sent {r["bytes_out"]} bytes' if r['event'] == 'close' else ''
         print(f'{when}  {r["event"]:5}  {r["host"]}:{r["port"]}{counts}  ({r["relay"]} {r["tunnel"]})')
     return 0
@@ -683,3 +727,265 @@ def log_lines(path):
                 seen.add((info.st_dev, info.st_ino))
                 lines = stream.read().decode(errors='replace').splitlines() + lines
     return lines
+
+
+# ---- jail net mode ----------------------------------------------------------------------------------------------
+
+MODE_WAIT = 5.0  # seconds the relay has to confirm a switch with its mode row
+MODE_ATTEMPTS = 3  # how often the container may change under a confirmation before the command gives up
+
+
+def show_mode(project):
+    """The mode the shared container started in, the one its relay runs in now, and the one its next start uses."""
+    import cli
+    import config
+    import jail_env
+
+    state = Path(jail_env.DEFAULT_STATE)
+    tag, name, relay, *_ = jail_env.names(project)
+    started = jail_env.container_mode(jail_env.inspect(name)) or jail_env.started_mode(project, state)[0]
+    profile = cli.project_profile(project)
+    if jail_env.stopped(name):
+        print('shared container  not running')
+    else:
+        print(f'started           {started}')
+        if started == 'none':
+            live = 'none (no relay)'
+        elif jail_env.stopped(relay):
+            live = 'unknown: its relay is not running'
+        else:
+            live = jail_env.live_mode(project, state) or 'unknown: its relay has no readable policy'
+            if live != started and live in ('relay', 'open'):
+                live += ' (switched with jail net mode)'
+        print(f'live              {live}')
+    print(f'next start        {config.network_mode(profile)} (profile {printable(profile)})')
+    return 0
+
+
+def mode_checks(project, target, identity):
+    """Everything that refuses a switch to target, checked again under the lock. Returns what the confirmation
+    describes, or None when the relay already runs in target mode."""
+    import config
+    import jail_env
+    import policy as relay_policy
+
+    state = Path(jail_env.DEFAULT_STATE)
+    tag, name, relay, *_ = jail_env.names(project)
+    folder = state / tag / 'relay'
+    info = jail_env.inspect(name)
+    started, started_strict = jail_env.started_mode(project, state)
+    # The container's own label first: the start record falls back to relay when it can't be read, and a start on
+    # another engine can rewrite it.
+    started = jail_env.container_mode(info) or started
+    if target == 'none' or started == 'none':
+        raise ValueError(
+            'jail net mode switches a running relay between relay and open; '
+            + (
+                'this container started in none, so it has no relay. '
+                if started == 'none'
+                else 'none needs a container without a relay. '
+            )
+            + 'Set network_mode in config.toml, then jail stop and start again'
+        )
+    if not info or not info.get('State', {}).get('Running') or jail_env.stopped(relay):
+        raise ValueError(
+            f'the shared container of {printable(project)} is not running, and jail net mode switches only a running '
+            'one. To start it in another mode, set network_mode in config.toml; for a single run, add --network open '
+            '--temp'
+        )
+    profile = jail_env.last_profile(state, tag) or 'default'
+    try:
+        compiled = relay_policy.read_compiled(folder)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f'the running relay has no readable policy ({exc}); stop the project and start it again'
+        ) from exc
+    if (
+        config.network_strict(profile)
+        or compiled.get('strict')
+        or jail_env.relay_strict(project, state, started_strict)
+    ):
+        raise ValueError(
+            f'profile {printable(profile)} or the running relay is strict (network_strict), so jail net mode leaves it '
+            f'as it is, in {compiled["mode"]} mode; stop and start the project to apply the profile'
+        )
+    if started == 'open' and target == 'relay':
+        raise ValueError(
+            'this container started in open mode; this version switches only containers that started in relay mode. '
+            'Set network_mode = "relay" in config.toml, then jail stop and start again'
+        )
+    relay_policy.refuse_other_engines(folder, identity)
+    relay_info = jail_env.inspect(relay) or {}
+    logged = any(m.get('Destination') == '/run/relay-log' for m in relay_info.get('Mounts') or [])
+    if not logged or relay_policy.relay_schema(folder) < 4:
+        raise ValueError(
+            'the running relay started before Jail could switch modes. Stop and start the project once (jail stop, then '
+            'start it), then retry'
+        )
+    # The policy alone can be one a switch published and the relay never confirmed: only the relay's row for this very
+    # file says it reads it.
+    if compiled['mode'] == target and mode_row(project, target, policy_digest(folder)):
+        return None
+    return {'engine': identity, 'workload': (info.get('Id'), relay_info.get('Id')), 'started': started}
+
+
+def running_now(project):
+    """What the confirmation lists: (processes, Remote Control tools, whether the desktop apps are on)."""
+    import jail_env
+
+    state = Path(jail_env.DEFAULT_STATE)
+    processes = jail_env.session_processes(jail_env.names(project)[1])
+    return processes, jail_env.remote_tools(state, project), jail_env.apps_enabled(project, state)
+
+
+def confirm_open(project, running):
+    """Show what open mode changes for everything already running, and ask. Nothing is held while it waits."""
+    import cli
+    import config
+
+    processes, remote, apps = running
+    profile = cli.project_profile(project)
+    print(f'Switch the running container of {printable(project)} to open mode.')
+    if processes is None:
+        print('Running in it: process list unavailable')
+    elif processes:
+        print('Running in it now, and switched with it:')
+        for pid, command in processes:
+            print(f'  {printable(pid)}  {printable(command)}')
+    else:
+        print('Running in it: nothing besides its SSH server')
+    print(f'Remote Control: {", ".join(sorted(remote)) or "off"}')
+    print(f'Desktop apps:   {"on" if apps else "off"}')
+    print(
+        'Open mode lets every process in the container reach any public hostname on port 443 that is not denied, and '
+        'upload anything the agent can read. Denies still apply.'
+    )
+    print(
+        'Tunnels opened from now on are logged (jail net log). Every session in the container already sends Node\'s '
+        'own fetch through the relay, so running sessions are switched too.'
+    )
+    print(
+        f'The next start returns to the profile\'s mode ({config.network_mode(profile)}). To keep open mode for every '
+        f'project of profile {printable(profile)}, set network_mode = "open" under [profiles.{printable(profile)}] in '
+        f'{config.path()}.'
+    )
+    sys.stdout.flush()
+    cli.drop_typed()
+    try:
+        answer = input('Switch to open mode? [y/N] ')
+    except EOFError:
+        answer = ''
+    return answer.strip().lower() in ('y', 'yes')
+
+
+def mode_rows(project):
+    """The shared relay's mode rows, oldest first."""
+    import policy as relay_policy
+
+    rows = []
+    for line in log_lines(relay_policy.log_dir(project) / 'shared.jsonl'):
+        if '"mode"' not in line:  # polled while the lock is held: most rows are tunnels, never parsed here
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(row, dict) and row.get('event') == 'mode':
+            rows.append(row)
+    return rows
+
+
+def policy_digest(folder):
+    import policy as relay_policy
+
+    return hashlib.sha256((Path(folder) / relay_policy.POLICY_NAME).read_bytes()).hexdigest()
+
+
+def mode_row(project, target, digest):
+    """Whether the shared relay has logged a mode row for this very policy (its SHA-256) in target mode. A digest is
+    of a policy with its own generation time, so no older row can match, and no clocks are compared."""
+    return any(row.get('mode') == target and row.get('policy') == digest for row in mode_rows(project))
+
+
+def switch_mode(project, target, yes=False):
+    """jail net mode [TARGET]: switch the running shared container's relay between relay and open mode. Only its
+    compiled policy changes: the relay reads the mode from it, and the next start publishes the profile's mode."""
+    import jail_env
+    import policy as relay_policy
+
+    if target is None:
+        return show_mode(project)
+    if target not in ('open', 'relay', 'none'):
+        raise ValueError(f'jail net mode takes open or relay, not {printable(target)}')
+    if link := state_path_symlink(data_dir()):
+        raise ValueError(f'Jail state path must not contain symlinks: {link}')
+    state = Path(jail_env.DEFAULT_STATE)
+    tag, _, relay, *_ = jail_env.names(project)
+    folder = state / tag / 'relay'
+    ask = target == 'open' and not yes
+    for _ in range(MODE_ATTEMPTS):
+        with jail_env.engine_operation():
+            seen = mode_checks(project, target, relay_policy.engine_id(jail_env.backend())[0])
+            if seen and ask and (not sys.stdin.isatty() or not sys.stdout.isatty()):
+                raise ValueError(
+                    'switching to open mode asks first, so it needs a terminal; pass --yes to switch without asking'
+                )
+            running = running_now(project) if seen and ask else None
+        if seen is None:
+            print(f'jail: the shared container of {printable(project)} already runs in {target} mode', file=sys.stderr)
+            return 0
+        if ask and not confirm_open(project, running):
+            print('jail: nothing was switched', file=sys.stderr)
+            return 1
+        with jail_env.engine_operation(), jail_env.project_lock(project):
+            backend = jail_env.backend()
+            identity = relay_policy.pin_engine(backend)[0]
+            again = mode_checks(project, target, identity)
+            if again is None:
+                print(
+                    f'jail: the shared container of {printable(project)} already runs in {target} mode', file=sys.stderr
+                )
+                return 0
+            if (again['engine'], again['workload']) != (seen['engine'], seen['workload']):
+                print('jail: the container or its engine changed while you were asked; checking again', file=sys.stderr)
+                continue
+            require_current_shared_relay(project)
+            compiled = relay_policy.read_compiled(folder)
+            # An earlier switch that timed out can have published it already: its file is still the one to confirm.
+            if compiled['mode'] != target:
+                last = jail_env.saved(project, state)
+                relay_policy.publish(
+                    folder,
+                    project,
+                    last[0] if last else (),
+                    compiled.get('profile'),
+                    mode=target,
+                    schema=relay_policy.relay_schema(folder),
+                    kept=compiled.get('presets'),
+                )
+                published = relay_policy.read_compiled(folder)
+                if published['mode'] != target:
+                    raise ValueError(
+                        f'the profile turned strict (network_strict) while Jail switched it, so the relay stays in '
+                        f'{published["mode"]} mode; stop and start the project to apply the profile'
+                    )
+            relay_policy.verify_mounted(folder, relay, backend)
+            digest = policy_digest(folder)
+            deadline = time.monotonic() + MODE_WAIT
+            while not mode_row(project, target, digest):
+                if time.monotonic() > deadline:
+                    message = (
+                        f'the policy for {target} mode is published, but the relay has not confirmed it within '
+                        f'{MODE_WAIT:g} seconds; see jail net mode and jail net log'
+                    )
+                    if target == 'open':
+                        message += (
+                            '. The relay may already allow open-mode traffic. Run jail net mode relay to switch back '
+                            'or jail stop to stop the project'
+                        )
+                    raise ValueError(message)
+                time.sleep(0.1)
+        until = ' until its next start' if target != again['started'] else ''
+        print(f'jail: the shared container of {printable(project)} now runs in {target} mode{until}', file=sys.stderr)
+        return 0
+    raise ValueError('the container kept changing while Jail checked it; nothing was switched, run the command again')
