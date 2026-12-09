@@ -16,7 +16,7 @@ python -m ruff check
 python -m pytest -q
 ```
 
-If a test fails, check whether the same test already fails on `main` and note that in the pull request. Mark the draft ready after cross-review and once the fast checks pass.
+If a test fails, check whether the same test already fails on `main` and note that in the pull request. Mark the draft ready once another reviewer has checked the changes and the fast checks pass.
 
 ## Real-container integration suite
 
@@ -44,4 +44,4 @@ After the matching source tree is on public `main`, the maintainer publishes the
 scripts/publish_wiki.sh --publish
 ```
 
-The script rewrites relative links between the checked-in pages into GitHub Wiki URLs and leaves any other wiki pages untouched.
+The GitHub CLI must be signed in to GitHub.com as the repository owner. The publisher uses that account's public noreply identity for wiki commits. The script rewrites relative links between the checked-in pages into GitHub Wiki URLs and leaves any other wiki pages untouched.

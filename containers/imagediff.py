@@ -31,6 +31,8 @@ FROZEN = (
     '/usr/local/lib/jail-cli',
     '/usr/local/lib/python3.*',
     '/usr/local/lib/libpython3*',
+    '/run/jail-desktop',
+    '/run/jail-t3',
     '/etc/claude-code',
     '/etc/codex',
     '/etc/ssh',

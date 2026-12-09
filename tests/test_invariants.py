@@ -205,15 +205,15 @@ def test_1_agent_container_is_rootless_read_only_and_unprivileged(tmp_path, monk
     assert run[run.index('--user') + 1] == f'{os.getuid()}:{os.getgid()}'
     writable = {target for _, target, ro in mounts_of(run) if not ro}
     opened = env.opened_at(project)
-    assert writable == {'/home/agent', '/home/agent/.t3', opened}, writable
+    assert writable == {'/home/agent', '/run/jail-t3', opened}, writable
     # Exercise both a non-reserved host path and the /workspace fallback explicitly so Linux CI
     # (where tmp_path is under /tmp) proves ordinary shared containers do not duplicate /workspace.
     _, _, _, host_path_run, _ = start_shared(tmp_path / 'host-path', monkeypatch, opened='/Users/example/my project')
     host_writable = {target for _, target, ro in mounts_of(host_path_run) if not ro}
-    assert host_writable == {'/home/agent', '/home/agent/.t3', '/Users/example/my project'}, host_writable
+    assert host_writable == {'/home/agent', '/run/jail-t3', '/Users/example/my project'}, host_writable
     _, _, _, fallback_run, _ = start_shared(tmp_path / 'fallback', monkeypatch, opened='/workspace')
     fallback_writable = {target for _, target, ro in mounts_of(fallback_run) if not ro}
-    assert fallback_writable == {'/home/agent', '/home/agent/.t3', '/workspace'}, fallback_writable
+    assert fallback_writable == {'/home/agent', '/run/jail-t3', '/workspace'}, fallback_writable
     tmpfs = list(option_values(run, '--tmpfs'))
     assert tmpfs and all('nosuid' in t and 'nodev' in t for t in tmpfs)
     for tool in ('claude', 'codex'):  # the arguments a --temp launch actually runs

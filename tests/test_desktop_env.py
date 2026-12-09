@@ -126,7 +126,7 @@ def test_codex_runs_keep_selinux_on_with_the_nested_sandbox_type(tmp_path,monkey
 def test_desktop_helper_runtime_is_on_container_local_tmpfs(monkeypatch):
     env=module('jail_env',monkeypatch)
     options=dict(part.partition('=')[::2] for part in env.DESKTOP_RUN.split(','))
-    assert options['type']=='tmpfs' and options['destination']=='/home/agent/.claude/remote/run'
+    assert options['type']=='tmpfs' and options['destination']=='/run/jail-desktop'
     assert options['tmpfs-mode']=='0700' and options['U']=='true'
     # Without this, stale helper folders under the shared home are copied in as container root.
     assert 'notmpcopyup' in options
@@ -223,7 +223,7 @@ def test_t3_home_is_isolated_per_profile_and_project_and_refuses_symlinks(tmp_pa
     other_root_a=env.t3_home_dir(other_state,'work',tag_a)
     assert len({home_a,home_b,personal_a,other_root_a})==4
     assert oct(home_a.stat().st_mode)[-3:]=='700'
-    assert in_source("make_profile_dir(home,'.t3')") and in_source("*mount(t3_home,'/home/agent/.t3')")
+    assert in_source("profile_runtime_link(home,'.t3','/run/jail-t3')") and in_source("*mount(t3_home,'/run/jail-t3')")
     outside=tmp_path/'outside';outside.mkdir()
     profile_home=env.home_dir(state,'work');profile_home.mkdir(parents=True)
     (profile_home/'.t3').symlink_to(outside)
@@ -679,7 +679,7 @@ def start_until_settings(env,monkeypatch,state,project,profile):
     monkeypatch.setattr(env,'inspect',lambda n:None)
     monkeypatch.setattr(env,'docker',lambda *a,**k:type('R',(),{'returncode':0,'stdout':'','stderr':''})())
     monkeypatch.setattr(env,'configure_claude',lambda home,remote,*_:said.append((home.name,remote)))
-    monkeypatch.setattr(env,'make_profile_dir',lambda *a:(_ for _ in ()).throw(Applied()))
+    monkeypatch.setattr(env,'profile_runtime_link',lambda *a:(_ for _ in ()).throw(Applied()))
     with pytest.raises(Applied):
         env.start(project,state,profile=profile)
     return said

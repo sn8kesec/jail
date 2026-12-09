@@ -37,7 +37,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import policy
-from paths import config_dir
+from paths import config_dir, resolved_path
 
 VERSION = 1
 PROFILE_NAME = re.compile(r'[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}')
@@ -76,7 +76,7 @@ def number(value, where):
 
 def normal(project):
     """How a project path is compared: ~ expanded, symlinks resolved, trailing slashes dropped."""
-    return str(Path(os.path.expanduser(str(project))).resolve())
+    return str(resolved_path(project))
 
 
 def project_key(text):
@@ -177,7 +177,7 @@ def validate(data):
             or not all(isinstance(n, str) and PLUGIN_NAME.fullmatch(n) for n in plugins)
             or len(set(plugins)) != len(plugins)
         ):
-            fail(f'{where} plugins must be a list of different plugin names, such as ["xreview"]')
+            fail(f'{where} plugins must be a list of different plugin names, such as ["formatter"]')
         app = table.get('github_app')
         if app is not None and (not isinstance(app, str) or not PROFILE_NAME.fullmatch(app)):
             fail(f'{where} github_app must be the name of an App from jail github configure --app')
@@ -266,6 +266,7 @@ def profile_for(project, chosen=None):
 # Claude Code's managed-settings path on Linux. A profile's managed_settings file is mounted there read-only, so
 # the agent can't change the policy its Claude Code enforces.
 MANAGED_SETTINGS = '/etc/claude-code/managed-settings.json'
+MANAGED_SOURCE = '/run/jail-operator-settings.json'
 
 
 def _strict_constant(name):
@@ -281,6 +282,7 @@ def check_managed_settings(data, where):
         value = None
     if not isinstance(value, dict):
         raise ValueError(f'{where}: must be a JSON object of Claude Code settings')
+    return value
 
 
 def refuse_writable_managed_settings(path, project, where):

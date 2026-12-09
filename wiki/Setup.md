@@ -10,6 +10,14 @@ Jail requires Python 3.12 or newer, Git, and rootless Podman. CI tests the boots
 - [Diagnostics with jail doctor](#diagnostics-with-jail-doctor)
 - [Updating and rolling back](#updating-and-rolling-back)
 
+To install a release archive, extract it, enter the new folder and run `sh install.sh`. The installer fetches the commit identified by the archive. Doctor reports that the installation is pinned. Install a newer archive to upgrade it. An explicit `--dir` selects the checkout destination, and an existing checkout must match any explicit `--repo` origin. For a downgrade, stop each shared project on every Podman connection where it runs. Then use the installed command, `jail rollback` or `jail setup --from /path/to/older-checkout`. An installer shipped before 0.2.0 cannot convert the newer profile layout.
+
+The first launch after upgrading to 0.2.0 may need to replace the mount points in a profile home. If Jail reports that another project still uses that home, stop the project on its Podman engine and retry the launch.
+
+If a profile layout change reports incomplete project records, stop that project on every engine where you used it. This includes engines selected by URL and connections you later removed. Then run `jail stop --confirm-all-engines-stopped PROJECT`. Jail checks the current engine, the default engine, named connections, and the local engine on Linux. An unreachable configured engine, a running shared project, or a temporary session for that project prevents recovery. Restore access to each configured connection before retrying. The confirmation covers any other engine you used. This step is needed when older records cannot identify every copy or an engine's identity changed.
+
+On Linux with SELinux enforcing, profile and project labels can prevent container startup. This configuration is unqualified.
+
 ## Standard installation
 
 Clone the repository into a folder outside any project you plan to open with an agent, then run `install.sh` as the regular user account that will run Jail.
@@ -28,7 +36,7 @@ Useful installer flags:
 | `--yes` | Run every step without asking, and keep the `standard` rules without the template question. AppArmor changes still need their own flag. |
 | `--dry-run` | Print every command the installer would run without making changes. |
 | `--prereqs-only` | Install prerequisites and clone Jail if needed, then stop before running `jail setup`. |
-| `--dir PATH` | Choose where to clone when running `install.sh` outside an existing Jail checkout. |
+| `--dir PATH` | Choose the checkout to use or the path where Jail should clone it. |
 | `--repo URL` | Override the repository URL when cloning from outside a checkout. |
 | `--lift-apparmor-userns` | Opt in to the host-wide AppArmor user-namespace setting required by Codex on Ubuntu 24.04. |
 | `--undo-apparmor-userns` | Remove the AppArmor sysctl file written by Jail and restore the runtime restriction. |

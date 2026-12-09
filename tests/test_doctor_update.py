@@ -312,6 +312,38 @@ def test_update_follows_the_current_versions_own_source(jail, installed, checkou
         update(jail, '--yes')
 
 
+def test_update_of_a_pinned_archive_points_to_a_different_tag(jail, installed, monkeypatch):
+    install = jail.install
+    current = install.current_name()
+    record = install.recorded_source(current)
+    install.write_source(current, {**record, 'branch': 'HEAD', 'url': None, 'upstream_branch': None})
+    monkeypatch.setattr(jail.launcher, 'mirror_git', lambda *args, **kwargs: pytest.fail('upstream lookup'))
+    with pytest.raises(ValueError, match=f'pinned to {current}; install a different tag to update'):
+        update(jail, '--yes')
+
+
+def test_archive_install_records_a_pin_from_a_branch_checkout(jail, checkout):
+    work, _ = checkout
+    (work / 'containers').mkdir()
+    (work / 'containers/launcher.py').write_text('')
+    git(work, 'add', 'containers/launcher.py')
+    git(work, 'commit', '-qm', 'Release fixture')
+    commit = git(work, 'rev-parse', 'HEAD')
+    assert git(work, 'symbolic-ref', 'HEAD') == 'refs/heads/main'
+
+    _, stage, created, record = jail.install.stage_controller(work, expected_commit=commit)
+    if created:
+        jail.install.discard_stage(stage)
+
+    assert record == {
+        'path': str(work.resolve()),
+        'branch': 'HEAD',
+        'commit': commit,
+        'url': None,
+        'upstream_branch': None,
+    }
+
+
 def test_without_a_terminal_it_asks_for_yes(jail, installed, checkout, tmp_path, monkeypatch):
     _, upstream = checkout
     push_upstream_change(upstream, tmp_path)
@@ -747,3 +779,27 @@ def test_a_long_profile_name_keeps_a_gap_before_its_detail(doctor, capsys):
     doctor()
     line = next(l for l in capsys.readouterr().out.splitlines() if 'jail-mac-test: claude' in l)
     assert 'jail-mac-test: claude  ' in line
+
+
+def test_interrupted_update_explains_how_to_finish_an_active_install(jail, checkout, tmp_path, monkeypatch, capsys):
+    work, upstream = checkout
+    install = jail.install
+    old = git(work, 'rev-parse', 'HEAD')[:12]
+    (install.controller_dir() / old).mkdir(parents=True)
+    install.point_current(old)
+    install.record_source(old, install.checkout_source(work))
+    push_upstream_change(upstream, tmp_path)
+
+    def interrupt_after_switch(args):
+        new = args.commit[:12]
+        (install.controller_dir() / new).mkdir()
+        install.record_source(new, {**args.record, 'commit': args.commit})
+        install.switch_controller(new)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(jail.launcher, 'staged_setup', interrupt_after_switch)
+    with pytest.raises(KeyboardInterrupt):
+        update(jail, '--yes')
+    assert 'run jail setup to finish the active installation' in capsys.readouterr().err
+    assert update(jail, '--yes') == 0
+    assert 'up to date' in capsys.readouterr().err

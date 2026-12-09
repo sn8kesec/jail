@@ -4,7 +4,7 @@
   "description": "The CLIs the Jail image installs, locked with integrity hashes in package-lock.json. Change a version here, then run: npm install --package-lock-only --ignore-scripts",
   "dependencies": {
     "@anthropic-ai/claude-code": "2.1.332",
-    "@openai/codex": "0.173.0",
+    "@openai/codex": "0.174.0",
     "pnpm": "10.18.3"
   }
 }

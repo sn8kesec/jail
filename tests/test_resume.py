@@ -560,18 +560,18 @@ def test_a_dry_run_shows_the_plan_and_changes_nothing(world, capsys):
 def test_the_plan_says_what_does_not_move(world, capsys):
     use = lambda n, i, **given: {'type': 'assistant', 'cwd': str(world.project.parent / 'other-repo'),  # noqa: E731
                                  'message': {'content': [{'type': 'tool_use', 'name': n, 'id': i, 'input': given}]}}
-    world.session(extra=[use('mcp__linear__search', '1'), use('Agent', '2'), use('Bash', '3', command='xreview pr 1 && git log'),
+    world.session(extra=[use('mcp__linear__search', '1'), use('Agent', '2'), use('Bash', '3', command='review-tool pr 1 && git log'),
                          use('Bash', '4', command='sleep 9', run_in_background=True)])
-    world.missing = 'xreview\n'
+    world.missing = 'review-tool\n'
     world.resumes()
     shown = capsys.readouterr().err
     assert 'MCP servers and app tools: linear' in shown
-    assert 'missing   commands the session ran: xreview\n' in shown
+    assert 'missing   commands the session ran: review-tool\n' in shown
     assert '1 unfinished subagent(s) and 1 command(s)' in shown
     assert f'missing   {world.project.parent / "other-repo"}: another folder' in shown
     assert 'Every project on that profile can read' in shown
     probe = next(c for c in world.calls if '--entrypoint=/bin/sh' in c)
-    assert '--network=none' in probe and set(probe[probe.index('sh', probe.index('-c')) + 1:]) == {'git', 'sleep', 'xreview'}
+    assert '--network=none' in probe and set(probe[probe.index('sh', probe.index('-c')) + 1:]) == {'git', 'sleep', 'review-tool'}
     assert not any(a.startswith('type=bind') for a in probe)
 
 
@@ -1160,7 +1160,7 @@ def test_no_worktrees_proposes_none(world, tree):
 def test_a_forged_worktree_named_with_yes_is_refused(world, tree):
     world.session(tree)
     (tree / '.git').write_text('gitdir: /elsewhere/.git/worktrees/feature\n')
-    refused(world, 'not to a worktree record', session=ID, worktree=[str(tree)])
+    refused(world, 'which is not part of', session=ID, worktree=[str(tree)])
 
 
 def test_a_worktree_the_container_cannot_show_opens_at_the_project(world, capsys):
@@ -1916,6 +1916,18 @@ def test_again_with_the_same_side_files_keeps_the_container(world):
     world.resumes(again=True)
     assert world.starts() == 1 and world.record()['side']['source'] == source
     assert [p.name for p in (world.resume.store() / 'side').iterdir()] == [Path(source).name]
+
+
+def test_reimport_checks_the_saved_side_files_before_reuse(world):
+    world.session()
+    world.side()
+    world.resumes()
+    saved = Path(world.record()['side']['source'])
+    extra = saved / 'unexpected'
+    extra.write_text('fixture')
+    with pytest.raises(ValueError, match='saved session files changed'):
+        world.resumes(again=True)
+    assert extra.read_text() == 'fixture'
 
 
 def test_a_refused_second_import_keeps_the_side_files_it_shares(world, monkeypatch):

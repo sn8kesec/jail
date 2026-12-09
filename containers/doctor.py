@@ -88,6 +88,8 @@ def runtime():
             return FAIL, 'no record of where this version came from; run jail setup --from <your Jail checkout>'
         if source.get('unsupported_upstream'):
             return FAIL, GIT_UPSTREAM_REMEDY
+        if source.get('branch') == 'HEAD' and not source.get('url'):
+            return OK, f'pinned to {source["commit"][:12]}; install a different tag to update'
         if not source.get('url'):
             return (
                 FAIL,

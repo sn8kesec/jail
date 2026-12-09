@@ -39,7 +39,7 @@ PARAMS = {
 
 
 def claim_stdio():
-    """Keep stdin and stdout for the protocol: returns private copies, which programs started later don't inherit.
+    """Keep the original protocol streams on descriptors that child processes do not inherit.
     For them and for this process, stdin is empty and stdout is stderr."""
     sys.stdout.flush()
     own = os.dup(0), os.dup(1)
