@@ -107,7 +107,7 @@ If a running relay still mounts policy from a retired state root or cannot read 
 
 ## Network modes
 
-A profile's `network_mode` in [Configuration](Configuration.md) and the `--network` flag choose between the same modes. Jail takes the flag first, then the profile's `network_mode`, then `relay`.
+A profile's `network_mode` in [Configuration](Configuration.md) and the `--network` flag select the network mode. Jail takes the flag first, then the profile's `network_mode`, then `relay`.
 
 | Mode | `network_mode` | `--network` | Behavior |
 | --- | --- | --- | --- |
@@ -154,10 +154,12 @@ A temporary run keeps `--network=none`. A shared container cannot use that, beca
 | Proxy variables | Jail sets none in any session, and the proxy it recorded as its own in the profile's Claude settings is taken out. A home from before Jail kept that record keeps its values, and the start says so. |
 | `jail codex --login` and Remote Control (`--remote`, `jail remote on`) | Refused. A Remote Control switch that is already on stays saved, and nothing starts until a relay is back. |
 | `--apps` | Connects the apps over SSH, with a warning: the CLIs they start have no model. The setup steps that need a network are left out. |
-| `jail net allow` and `jail net deny` | Saved. Only temporary runs with a relay use them, such as `--network relay`. |
-| `jail net blocked` and `jail net log` | Nothing new to show, since no relay records anything |
+| `jail net allow <target>` | Saves an explicit grant unless the profile is strict. Refreshes the project's running relays, including those of temporary runs and a shared container still using its earlier mode. The shared container has no relay after it is replaced in `none` mode. |
+| `jail net allow --blocked` | Refused, including when a temporary relay recorded refusals. |
+| `jail net deny` | Saves the deny and refreshes the project's active shared and temporary relays. |
+| `jail net blocked` and `jail net log` | A shared container in `none` mode produces no relay records. Other running relays can still report refusals. `jail net log` shows connections recorded by open-mode relays, including retained records from finished runs. |
 
-Switching a profile to or from `none` replaces its shared containers on their next start. The old relay and broker are removed first; if one cannot be removed, nothing starts. Until then a running container keeps the relay it has. If a relay of the project was also started on another Podman engine and not stopped there, removing the policy makes that relay refuse everything, and a `jail rollback` that has to stop relays still names that engine. `jail rollback` leaves a container that has no relay running, also when it refuses. An older version's `jail doctor` then reports its relay as missing until you run `jail stop`.
+Switching a profile to or from `none` replaces its shared containers on their next start. The old relay and broker are removed first; if one cannot be removed, nothing starts. Until then a running container keeps the relay it has. The rule commands can still refresh that relay. Their message about only temporary relays using the rules describes what happens after replacement. If a relay of the project was also started on another Podman engine and not stopped there, removing the policy makes that relay refuse everything, and a `jail rollback` that has to stop relays still names that engine. `jail rollback` leaves a container that has no relay running, also when it refuses. An older version's `jail doctor` then reports its relay as missing until you run `jail stop`.
 
 A profile's home and settings are shared by its projects, so a container of the same profile that still runs in another mode can lose or regain the proxy in its Claude settings. Its sessions keep their own variables.
 
@@ -176,7 +178,7 @@ A profile's home and settings are shared by its projects, so a container of the 
 | GitHub App broker | A bound project does not start, also with `--temp` or `--fresh-home` |
 | `network` left unset | Still the default presets (GitHub, PyPI, npm and the rest), so list presets to narrow it |
 
-Turning `network_strict` on or off replaces the shared container on its next start, under the usual rules for running sessions. Before that, the next start, connection or `jail net` change narrows a running relay of that profile to the profile's list, an open relay included, and closes its other tunnels. Two cases do not narrow: a project that you move from another profile keeps that profile's network, which the refusal says; end its sessions or use `--restart`. A project bound to the GitHub App broker is refused before anything is narrowed. The web tools stay available in that container until it is replaced. A relay that became strict stays strict until its container is replaced, also when the profile no longer is. If the profile is gone or lists no presets any more, the relay keeps the presets it has. Strict profiles also [deny the CLIs' web tools](Security.md#strict-profiles); read there what that does not prevent.
+Turning `network_strict` on or off replaces the shared container on its next start, under the usual rules for running sessions. Before that, the next start, connection or `jail net` change narrows a running relay of that profile to the profile's list, an open relay included, and closes its other tunnels. Two cases do not narrow: a project that you move from another profile keeps that profile's network, which the refusal says; end its sessions or use `--restart`. A project bound to the GitHub App broker is refused before anything is narrowed. Narrowing the relay leaves the running container's CLI settings in place. A relay that became strict stays strict until its container is replaced, also when the profile no longer is. If the profile is gone or lists no presets any more, the relay keeps the presets it has. On a new start, strict profiles mount files that deny CLI web tools. Claude Code uses an organization's server-managed policy by default when one is supplied, so its web tools can still be available. See [Strict profiles](Security.md#strict-profiles) for the scope of the denials.
 
 ## IPv6 translation and relay updates
 

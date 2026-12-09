@@ -49,7 +49,7 @@ A strict profile refuses a custom image each time its container starts or is use
 
 A [Jail command plugin](Configuration.md#jail-command-plugins) runs with everything its profile has in Jail: the project, sign-ins, provider variables and allowed hosts. Approving one is trusting its author with those, and approval is the only judgment made of its code. Read the files before you approve. The address of a Git source does not prove the author of a commit: GitHub also serves commits of forks under the original repository's address. If someone gave you a commit ID, check that it is on a branch or tag of that repository.
 
-Jail runs nothing from a plugin on the host. It fetches one commit over HTTPS with Git, without your Git configuration, hooks, filters, submodules, credentials or prompts, and reads the files from Git's own objects. For a local folder, Jail resolves the path once each time it reads it and shows the result; from there it follows no link, on the way to the folder or in it. The files are kept under a digest in host-only state that no container mounts writable, and Jail checks that digest again before each start. Only `config.toml` on the host enables a plugin. No file in a project can.
+Jail runs nothing from a plugin on the host. It fetches one commit over HTTPS with Git, without your Git configuration, hooks, filters or submodules, and reads the files from Git's own objects. Fetches use no credentials by default. For a private GitHub repository, Jail can ask to use your `gh` sign-in for that fetch. For a local folder, Jail resolves the path once each time it reads it and shows the result; from there it follows no link, on the way to the folder or in it. The files are kept under a digest in host-only state that no container mounts writable, and Jail checks that digest again before each start. Only `config.toml` on the host enables a plugin. No file in a project can.
 
 In a container the plugin folder is read-only. Plugin commands come after the image's on `PATH`, so they do not stand in for `git` or `claude` by accident. That is no protection against the agent, which can change its own `PATH` or run a plugin in any way it likes. An installed plugin stays at the version you approved until you run `jail plugin update`.
 
@@ -82,17 +82,18 @@ A container started before the change keeps its older requirements until it is r
 Desktop app connections use a loopback-only SSH bridge with a per-project key pair and pinned host key, disabling agent, X11, socket, and remote forwarding. See [Desktop apps](Desktop-apps.md).
 
 `--acp` connects an ACP client on the host to an agent in the container. Jail answers the agent's file and terminal requests with an error, so the client never sees them. It also withholds the client's MCP servers, extension fields and the contents of host files. Messages the agent may send are session updates, permission requests and answers to the client. See [ACP clients on the host](Desktop-apps.md#acp-clients-on-the-host).
+
 ## Strict profiles
 
 A profile with `network_strict = true`, such as one from the `sealed` template, is for work where the agent should reach its model and nothing else. It has three parts:
 
 - The relay allows only the profile's own presets and `allow_hosts`. [Network rules](Network.md#strict-profiles) lists what is left out or refused.
-- Jail mounts two host files read-only. `/etc/claude-code/managed-settings.json` denies Claude Code's `WebSearch` and `WebFetch`. `/etc/codex/requirements.toml` repeats the image's sandbox and approval constraints and turns Codex web search off. The agent's own settings, which it can write, cannot override either file. The files are mounted when a container starts, so a container that already runs keeps its web tools until it is replaced.
+- Jail mounts two host files read-only. `/etc/claude-code/managed-settings.json` denies Claude Code's `WebSearch` and `WebFetch`. `/etc/codex/requirements.toml` repeats the image's sandbox and approval constraints and turns Codex web search off. The agent's own settings, which it can write, cannot override either file. Claude Code uses an organization's server-managed settings in place of its local managed file by default. With that policy in effect, Claude Code can offer those tools unless the policy denies them. Jail combines its strict-profile denials with any operator `managed_settings` in the local file. These mounts take effect when a container starts. A running container keeps the policy files mounted at its start until Jail replaces it.
 - A project bound to the GitHub App broker is refused, for temporary runs too, because the broker reaches GitHub outside the relay.
 
 ### What the tool denials cover
 
-The check runs the CLIs of the image, Claude Code 2.1.332 and Codex 0.173.0, against a fake model provider on Ubuntu 24.04. It reads which tools they offer the model. It covers terminal sessions and SSH commands in a shared container, `--temp` runs, and `--temp --fresh-home` runs.
+The check runs the CLIs of the image, Claude Code 2.1.332 and Codex 0.174.0, against a fake model provider on Ubuntu 24.04. It reads which tools they offer the model. It covers terminal sessions and SSH commands in a shared container, `--temp` runs, and `--temp --fresh-home` runs. The fake-provider check does not cover a Claude Code sign-in that receives server-managed settings from an organization.
 
 Claude Desktop, the ChatGPT app, T3 Code and Remote Control are not qualified for a strict profile, and neither is an image of your own (`--image`). They bring a client of their own or start the CLI through one, and nobody has checked what those do with the two files. Jail says so when you use one with a strict profile, and does not stop you. Their relay rules are the same.
 
