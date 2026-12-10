@@ -34,6 +34,7 @@ import acp
 import config
 import images
 import hosttools
+import wsl
 import plugins
 import resume
 import ssh_alias
@@ -301,7 +302,7 @@ def publish_policy(project, state, allow_hosts=(), profile=None, mode='relay', s
 
 
 def login_command(project, state):
-    """Codex browser sign-in without device code: the callback is tunnelled from the Mac."""
+    """Forward the host browser callback to the Codex login inside the container."""
     tag, name = names(project)[:2]
     return [
         '/usr/bin/ssh',
@@ -924,8 +925,20 @@ def status(project, state):
         'opens_at': opened_at(project),
         'remote_control': list(remote_tools(state, project)),
         'network_mode': container_mode(info),
+        'network_mode_live': live_mode(project, state) if running and not stopped(relay) else None,
         'worktrees': worktrees.describe(project, state / tag, info),
     }
+
+
+def live_mode(project, state):
+    """The mode the shared relay reads now, from its compiled policy, which differs from the label after jail net mode.
+    None without a readable policy, as for a container started in none."""
+    import policy
+
+    try:
+        return policy.read_compiled(state / names(project)[0] / 'relay')['mode']
+    except (OSError, ValueError):
+        return None
 
 
 def say(message):
@@ -1489,6 +1502,11 @@ def check_move(old, project, state):
 def engine_on(connection, *, local=False):
     """The engine on a named connection, or on its default one whatever this shell selects."""
 
+    on_wsl = wsl.local_route()
+    if on_wsl and connection:
+        raise ValueError('Jail on WSL cannot use a saved remote Podman connection')
+    local = local or on_wsl
+
     def run(*args, capture=True, check=True, timeout=120):
         env = {
             k: v
@@ -1894,7 +1912,8 @@ def start_locked(
         relay_dir = publish_policy(project, state, allow_hosts, profile, mode, strict=strict)
         if mode != 'none':
             relay_policy.require_strict(relay_dir, strict)
-        log = relay_policy.make_log_dir(project) if mode == 'open' else None
+        # Every shared relay logs, so a switch to open mode (jail net mode) needs no restart to be on record.
+        log = relay_policy.make_log_dir(project) if mode != 'none' else None
         prepare_accounts(policy)
         profile_runtime_link(home, '.claude/remote/run', '/run/jail-desktop')
         profile_runtime_link(home, '.t3', '/run/jail-t3')
@@ -2325,6 +2344,7 @@ def provider_files(profile):
             continue
         where = f'profile {profile} {key} in {config.path()}'
         p = plain(value)
+        wsl.native(p, where)
         outside_protected(p, where)
         outside_credentials(p, where)
         if not p.is_file():
@@ -2547,6 +2567,8 @@ def ensure(
             # What is left is no reason to refuse a session: the container is replaced once nothing runs in it.
             same_trees = same_sides = bool(active_sessions(name) or admitted_elsewhere(project, state))
         if same_rest and same_trees and same_sides and not restart:
+            if wsl.release():
+                engine()
             reconcile(project, state, wanted[0], wanted[2], wanted[3], strict)  # profile settings changes apply now
             admit(project, state)
             return wanted[2]
@@ -2673,7 +2695,9 @@ def login(
     )
     refuse_offline(profile, 'sign in with another profile', inspect(names(project)[1]))
     print(
-        'Open the printed URL in your browser on this Mac; the sign-in returns through the SSH tunnel.', file=sys.stderr
+        'Open the printed URL in your browser on '
+        f'{"Windows" if wsl.release() else "this Mac"}. The sign-in returns through the SSH tunnel.',
+        file=sys.stderr,
     )
     return sign_in(project, state)
 
@@ -2689,15 +2713,22 @@ def sign_in(project, state):
 def active_sessions(name):
     """How many processes run in the container besides its own sshd (process 1): terminals, desktop app
     connections, Remote Control. Unknown counts as busy, so work is never lost on a guess."""
+    rows = session_processes(name)
+    return 1 if rows is None else len(rows)
+
+
+def session_processes(name):
+    """[(pid, command)] of the processes in the container besides its own sshd (process 1), None when the listing
+    can't be trusted. The commands are the workload's own names: escape them before they reach a terminal."""
     result = backend().top(name, 'pid', 'comm')
     lines = [line.split() for line in (result.stdout or '').splitlines() if line.strip()]
-    # Only a well-formed listing whose process 1 is sshd can say "idle"; anything else counts as busy.
+    # Only a well-formed listing whose process 1 is sshd can say "idle"; anything else is unknown.
     if result.returncode or not lines or [w.upper() for w in lines[0][:2]] != ['PID', 'COMMAND']:
-        return 1
+        return None
     rows = [row for row in lines[1:] if len(row) >= 2]
     if len(rows) != len(lines) - 1 or ['1', 'sshd'] not in [row[:2] for row in rows]:
-        return 1
-    return sum(1 for row in rows if row[0] != '1')
+        return None
+    return [(row[0], ' '.join(row[1:])) for row in rows if row[0] != '1']
 
 
 def replacement_reason(info, wanted, previous, same_files=True, same_home=True, same_trees=True, same_sides=True):
@@ -2739,14 +2770,15 @@ def reconcile(project, state, allow_hosts, profile, mode, strict=False):
     if relay.is_dir():
         import policy
 
-        # In the form the running relay reads, as a refresh does.
-        schema, kept = 4, None
+        # In the form and the mode the running relay reads, as a refresh does: jail net mode may have switched it.
+        schema, kept, live = 4, None, mode
         if (relay / policy.POLICY_NAME).exists():
             schema = policy.relay_schema(relay)
             running = policy.read_compiled(relay)
             strict = strict or running.get('strict', False)
             kept = running.get('presets') if running.get('strict') else None
-        publish_policy(project, state, allow_hosts, profile, mode, schema, strict, kept)
+            live = mode if mode == 'none' else running['mode']  # a container without a relay keeps none
+        publish_policy(project, state, allow_hosts, profile, live, schema, strict, kept)
         # The container keeps the tools it started with, so it isn't reused for a profile that turned strict meanwhile.
         if mode != 'none':
             policy.require_strict(relay, strict)
@@ -3056,7 +3088,8 @@ def run(
         and not signed_in(project, state)
         and sys.stdin.isatty()
     ):
-        say('Codex needs a one-time sign-in. Open the URL below in your browser on this Mac.')
+        location = 'Windows' if wsl.release() else 'this Mac'
+        say(f'Codex needs a one-time sign-in. Open the URL below in your browser on {location}.')
         sign_in(project, state)
     if terminal:
         if tool != 'exec':
@@ -3117,6 +3150,7 @@ def main(argv=None):
         ap.error('--confirm-original-engine is for stop only')
     if args.remote and args.command not in ('stop', 'off'):
         ap.error('--remote is for stop only')
+    wsl.native(ROOT, 'Jail controller')
     hosttools.start(args.project)
     if args.chatgpt_workspace and args.command != 'login':
         raise ValueError(

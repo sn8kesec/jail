@@ -34,6 +34,7 @@ import config
 import hosttools
 import native_plugins
 import policy
+import wsl
 from install import GIT_CA_DIRECTORY_LISTS, GIT_CA_PATHS, discard_stage, lock_tree, redact, verify_git_path
 from paths import credential, data_dir, hold, mount, outside_credentials, outside_protected, plain, printable
 from paths import state_path_symlink
@@ -278,6 +279,7 @@ class Folder:
     def __init__(self, path, sub=''):
         top = plain(path)
         self.path = top / sub
+        wsl.native(self.path, 'Plugin folder', tree=True)
         outside_protected(self.path, 'Plugin folder')
         outside_credentials(self.path, 'Plugin folder')
         if not top.is_dir():

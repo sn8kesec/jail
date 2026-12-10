@@ -424,6 +424,21 @@ def refuse_wider_mode(directory, engine, mode):
         )
 
 
+def refuse_other_engines(directory, identity):
+    """Refuse to switch the folder's relay while another engine is on record for it, in either direction: a relay of
+    this folder there reads the same policy and would switch too. identity is the pinned engine's (pin_engine)."""
+    others = {**relay_engines(directory)}
+    if identity:
+        others.pop(identity, None)
+    if others:
+        where = ', '.join(sorted(c or 'one Jail could not identify' for c in others.values()))
+        raise ValueError(
+            f'this project was also started on another Podman connection ({where}) and may still run there, with a '
+            'relay that this switch would change too. On that connection run jail stop for this project, then retry. '
+            'If all copies of the project have stopped, run jail stop --confirm-all-engines-stopped PROJECT'
+        )
+
+
 def forget_engine(directory, engine, checked):
     """Once the folder's relay and its container are gone from the engine in use, which must still be the one that
     was checked (its engine_id then). Only that engine's entry: a relay of the same name here may be another one, from

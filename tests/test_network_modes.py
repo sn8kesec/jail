@@ -216,10 +216,11 @@ def identity(run):
 
 
 @pytest.mark.parametrize('mode', ['relay', 'open'])
-def test_a_shared_start_gives_its_relay_the_mode_and_only_an_open_one_a_log(tmp_path, monkeypatch, mode):
+def test_a_shared_start_gives_its_relay_the_mode_and_a_log_in_both_modes(tmp_path, monkeypatch, mode):
     """The relay runs as the engine's user, which owns its folders, whatever number this command has (on a macOS
     Podman machine or a remote connection, another one). Its ID mapping is the agent's, like every sidecar's: another
-    one makes Podman copy the image. The log folder is the only thing it can write."""
+    one makes Podman copy the image. The log folder is the only thing it can write, in relay mode too, so jail net mode
+    can switch it to open without a restart."""
     monkeypatch.setattr(os, 'getuid', lambda: 4242)
     monkeypatch.setattr(os, 'getgid', lambda: 4243)
     monkeypatch.syspath_prepend(str(ROOT / 'tests'))
@@ -239,13 +240,12 @@ def test_a_shared_start_gives_its_relay_the_mode_and_only_an_open_one_a_log(tmp_
     assert all(identity(c)[0] == '' for c in calls if c[:2] == ('run', '-d'))
     writable = [w for w in run if str(w).startswith('type=bind') and not w.endswith(',ro')]
     log = Path.home() / '.local/share/jail/net-logs' / tag
-    assert writable == ([f'type=bind,src={log.resolve()},dst=/run/relay-log'] if mode == 'open' else [])
-    assert ('/run/relay-log/shared.jsonl' in run) == (mode == 'open') == log.is_dir()
+    assert writable == [f'type=bind,src={log.resolve()},dst=/run/relay-log']
+    assert run[run.index('--log') + 1] == '/run/relay-log/shared.jsonl' and log.is_dir()
     assert not any('relay-log' in str(w) or 'net-logs' in str(w) for w in agent)
     assert compiled(state / tag / 'relay')['mode'] == mode
     assert sessions[0]['network_mode'] == mode
-    if mode == 'open':
-        assert log.stat().st_mode & 0o777 == 0o700
+    assert log.stat().st_mode & 0o777 == 0o700
 
 
 @pytest.mark.parametrize('info', ['', '{}', '[]', '{"host": {"idMappings": {"uidmap": [], "gidmap": []}}}',
@@ -279,16 +279,20 @@ def test_a_symlinked_log_folder_is_refused(jail, project, tmp_path):
         jail.policy.make_log_dir(project)
 
 
-@pytest.mark.parametrize('mode, value', [('open', '1'), ('relay', None)])
-def test_every_session_of_an_open_shared_container_uses_the_proxy_in_node(jail, monkeypatch, tmp_path, mode, value):
-    """enter starts terminal, SSH and Remote Control sessions alike; sshd drops the container's own variables."""
+@pytest.mark.parametrize('mode, value', [('open', '1'), ('relay', '1'), ('none', None)])
+def test_every_session_with_a_relay_uses_the_proxy_in_node(jail, monkeypatch, tmp_path, mode, value):
+    """enter starts terminal, SSH and Remote Control sessions alike; sshd drops the container's own variables. In relay
+    mode too: jail net mode can switch the relay a running session uses, and agent-proxy-open, which only
+    an open start adds, decides nothing any more."""
     cs = jail.codex_session
     monkeypatch.delenv('NODE_USE_ENV_PROXY', raising=False)
     monkeypatch.setenv('PATH', os.environ['PATH'])
     session = tmp_path / 'session.json'  # the project's: a start on another engine may say otherwise
     session.write_text(json.dumps({'network_mode': 'relay' if mode == 'open' else 'open'}))
     hosts = tmp_path / 'hosts'
-    hosts.write_text('10.89.0.2 agent-proxy # agent-proxy-open\nagent-proxy-open\n\n' + ('10.89.0.2 agent-proxy-open\n' if mode == 'open' else ''))
+    hosts.write_text('127.0.0.1 localhost # agent-proxy\nagent-proxy\n\n'
+                     + ('10.89.0.2 agent-proxy\n' if mode != 'none' else '')
+                     + ('10.89.0.2 agent-proxy-open\n' if mode == 'open' else ''))
     paths = {'/run/codex-policy/session.json': session, '/etc/hosts': hosts}
     monkeypatch.setattr(cs, 'Path', lambda p: paths.get(p) or Path(p))
     monkeypatch.setattr(cs, 'common', lambda: SimpleNamespace(provider_env=dict, with_plugins=str))
@@ -550,22 +554,28 @@ def net_log(jail, monkeypatch, project, *flags):
 
 def test_net_log_merges_every_relays_files_and_shows_only_what_the_relay_writes(jail, monkeypatch, project, capsys):
     assert net_log(jail, monkeypatch, project) == 0
-    assert 'only open mode logs' in capsys.readouterr().err
+    assert ('a tunnel is logged when the relay admits it in open mode, and its close row follows even after a switch '
+            'back') in capsys.readouterr().err
     folder = jail.policy.make_log_dir(project)
     row = {'event': 'open', 'tunnel': 'a' * 12, 'time': 5, 'host': 'example.com', 'port': 443}
-    bad = [{**row, 'tunnel': 'x\x1b'}, {**row, 'host': '\x1b[2Jevil'}, {**row, 'time': '5'}, {**row, 'event': 'x'}, {**row, 'event': 'close'}, ['x'], 7]
+    mode = {'time': 4, 'event': 'mode', 'mode': 'open', 'policy': 'f' * 64}
+    bad = [{**row, 'tunnel': 'x\x1b'}, {**row, 'host': '\x1b[2Jevil'}, {**row, 'time': '5'}, {**row, 'event': 'x'},
+           {**row, 'event': 'close'}, {**mode, 'mode': '\x1b[2J'}, {**mode, 'mode': 'none'}, {**mode, 'time': '4'}, ['x'], 7]
     (folder / 'shared.jsonl.1').write_text(json.dumps({**row, 'time': 1}) + '\n')
-    (folder / 'shared.jsonl').write_text('\n'.join(map(json.dumps, [*bad, {**row, 'path': '/secret'}])) + '\nnot json\n\xff')
+    (folder / 'shared.jsonl').write_text('\n'.join(map(json.dumps, [*bad, mode, {**row, 'path': '/secret'}]))
+                                         + '\nnot json\n\xff')
     (folder / 's-temp-1.jsonl').write_text(json.dumps({**row, 'event': 'close', 'time': 3, 'bytes_in': 10, 'bytes_out': 2}))
     (folder / 'notes.txt').write_text(json.dumps(row))
     assert net_log(jail, monkeypatch, project, '--json') == 0
     shown = json.loads(capsys.readouterr().out)
     assert [(r['time'], r['event'], r['relay']) for r in shown] == [
-        (1, 'open', 'shared'), (3, 'close', 's-temp-1'), (5, 'open', 'shared')]
+        (1, 'open', 'shared'), (3, 'close', 's-temp-1'), (4, 'mode', 'shared'), (5, 'open', 'shared')]
+    assert shown[2] == {'time': 4, 'event': 'mode', 'mode': 'open', 'relay': 'shared'}  # the digest stays in the file
     assert all('path' not in r for r in shown)
     assert net_log(jail, monkeypatch, project) == 0
     text = capsys.readouterr().out
     assert 'example.com:443  received 10, sent 2 bytes  (s-temp-1 aaaaaaaaaaaa)' in text and '\x1b' not in text
+    assert re.search(r'^\S+ \S+  mode   open  \(shared\)$', text, re.M)
 
 
 def test_net_log_pairs_tunnels_and_keeps_their_order_across_a_rotation(jail, monkeypatch, project, capsys):
@@ -1620,3 +1630,559 @@ def test_setup_preserves_a_live_temporary_run_with_an_older_policy_target(jail, 
     assert world.up == {session, session + '-relay'}
     assert (folder / 'policy.json').exists()
     assert (stopped / 'policy.json').read_bytes() == stored
+
+
+# ---- jail net mode: the relay's side ------------------------------------------------------------------
+
+def test_decide_says_which_mode_decided(jail, monkeypatch, tmp_path):
+    relay = use(jail, monkeypatch, tmp_path, 'open', denies=[{'host': 'denied.example.com', 'port': 443}])
+    assert relay.decide('example.com', 443) == (False, None, 'open')
+    assert relay.decide('denied.example.com', 443) == (None, 'destination denied', 'open')  # a deny wins in open mode
+    assert relay.admit('example.com', 443, '8.8.8.8') == (True, 'open')
+    use(jail, monkeypatch, tmp_path, 'relay')
+    assert relay.decide('example.com', 443) == (None, 'destination denied', 'relay')
+    assert relay.admit('example.com', 443, '8.8.8.8') == (False, 'relay')
+    assert relay.permitted('example.com', 443, '8.8.8.8') is False  # never a tuple, which would always be true
+    (tmp_path / 'policy.json').write_text('{')
+    relay._cache['key'] = None
+    assert relay.admit('example.com', 443, '8.8.8.8') == (False, None)
+
+
+@pytest.fixture
+def tunnels(jail, monkeypatch, tmp_path):
+    """A relay with a connection log, and open(host) that holds a TLS tunnel through it to an echoing upstream."""
+    from test_runtime import hello
+    relay = use(jail, monkeypatch, tmp_path, 'relay')
+    monkeypatch.setattr(relay, 'RECHECK', 0.05)
+    monkeypatch.setattr(relay, 'address_denial', lambda address, private: None)
+    upstream = socket.create_server(('127.0.0.1', 0))
+    monkeypatch.setattr(relay, 'resolve', lambda h, p: [] if not relay.allowed(h, p) else [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, '', upstream.getsockname())])
+
+    def serve():
+        while True:
+            try:
+                conn, _ = upstream.accept()
+            except OSError:
+                return
+            threading.Thread(target=echo, args=(conn,), daemon=True).start()
+
+    def echo(conn):
+        with conn:
+            while data := conn.recv(65536):
+                conn.sendall(b'ok' if data.startswith(b'\x16') else data)
+
+    threading.Thread(target=serve, daemon=True).start()
+    log = tmp_path / 'shared.jsonl'
+    server = relay.Server(('127.0.0.1', 0), relay.Relay, clients={'127.0.0.1'}, log=relay.ConnectionLog(log))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def open_tunnel(host):
+        client = socket.create_connection(server.server_address, timeout=5)
+        client.sendall(f'CONNECT {host}:443 HTTP/1.1\r\n\r\n'.encode())
+        assert b'200' in client.recv(64)
+        client.sendall(hello(host))
+        assert client.recv(64) == b'ok'
+        return client
+
+    def logged(count):
+        deadline = time.monotonic() + 5
+        while (len(rows(log)) if log.exists() else 0) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return rows(log) if log.exists() else []
+    yield SimpleNamespace(relay=relay, open=open_tunnel, log=log, logged=logged)
+    server.shutdown()
+    server.server_close()
+    upstream.close()
+
+
+def test_a_tunnel_admitted_in_relay_mode_is_never_logged(jail, monkeypatch, tmp_path, tunnels):
+    """Relay rules allowed it, and its traffic is what relay mode allows, also once the relay is open."""
+    listed = [{'host': 'listed.example.com', 'port': 443}]
+    use(jail, monkeypatch, tmp_path, 'relay', listed)
+    client = tunnels.open('listed.example.com')
+    use(jail, monkeypatch, tmp_path, 'open', listed)
+    client.sendall(b'more')
+    assert client.recv(64) == b'more'
+    client.close()
+    time.sleep(0.3)
+    assert not tunnels.log.exists()
+
+
+@pytest.mark.parametrize('ending', ['revoked', 'closed'])
+def test_a_tunnel_admitted_in_open_mode_has_its_close_row_after_a_switch_back(jail, monkeypatch, tmp_path, tunnels,
+                                                                             ending):
+    """Back in relay mode the host is unlisted, so the relay revokes the tunnel; or it is listed, and the tunnel
+    ends on its own. Either way the open row gets its close row."""
+    listed = [{'host': 'echo.example.com', 'port': 443}] if ending == 'closed' else []
+    use(jail, monkeypatch, tmp_path, 'open', listed)
+    client = tunnels.open('echo.example.com')
+    assert [r['event'] for r in tunnels.logged(1)] == ['open']
+    use(jail, monkeypatch, tmp_path, 'relay', listed)
+    if ending == 'closed':
+        client.sendall(b'still')
+        assert client.recv(64) == b'still'
+        client.close()
+    else:
+        client.settimeout(5)
+        assert client.recv(64) == b''
+        client.close()
+    first, last = tunnels.logged(2)
+    assert (first['event'], last['event'], first['tunnel']) == ('open', 'close', last['tunnel'])
+    assert last['host'] == 'echo.example.com' and last['bytes_in'] > 0
+
+
+def mode_rows(path):
+    return [(r['mode'], r['policy']) for r in rows(path) if r['event'] == 'mode'] if path.exists() else []
+
+
+def digest(path):
+    import hashlib
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def test_the_watcher_writes_one_mode_row_per_change(jail, monkeypatch, tmp_path):
+    relay = use(jail, monkeypatch, tmp_path, 'relay')
+    path = tmp_path / 'shared.jsonl'
+    log = relay.ConnectionLog(path)
+    seen = []
+    for mode in ('relay', 'relay', 'open', 'open', 'relay'):
+        if mode != (seen[-1] if seen else 'relay'):
+            use(jail, monkeypatch, tmp_path, mode)
+        seen.append(mode)
+        relay.note_mode(log)
+        relay.note_mode(log)
+    assert [m for m, _ in mode_rows(path)] == ['relay', 'open', 'relay']
+    assert mode_rows(path)[-1][1] == digest(tmp_path / 'policy.json')
+    assert all(set(r) == {'time', 'event', 'mode', 'policy'} for r in rows(path))
+
+
+def test_a_refresh_in_the_same_mode_gets_a_row_for_its_own_file(jail, monkeypatch, tmp_path):
+    """jail net mode confirms a switch by the row of the file it published; after jail net allow rewrites the policy,
+    asking for the mode the relay is already in looks for the row of the new file."""
+    relay = use(jail, monkeypatch, tmp_path, 'open')
+    path = tmp_path / 'shared.jsonl'
+    log = relay.ConnectionLog(path)
+    relay.note_mode(log)
+    use(jail, monkeypatch, tmp_path, 'open', destinations=[{'host': 'example.com', 'port': 22}])
+    relay.note_mode(log)
+    relay.note_mode(log)
+    assert [m for m, _ in mode_rows(path)] == ['open', 'open']
+    assert mode_rows(path)[-1][1] == digest(tmp_path / 'policy.json')
+
+
+def test_the_watcher_records_a_switch_while_nothing_flows_and_outlives_an_unreadable_policy(jail, monkeypatch, tmp_path):
+    relay = use(jail, monkeypatch, tmp_path, 'relay')
+    monkeypatch.setattr(relay, 'RECHECK', 0.02)
+    path = tmp_path / 'shared.jsonl'
+    stop = threading.Event()
+    watcher = threading.Thread(target=relay.watch_mode, args=(relay.ConnectionLog(path), stop), daemon=True)
+    watcher.start()
+
+    def wait(count):
+        deadline = time.monotonic() + 5
+        while len(mode_rows(path)) < count and time.monotonic() < deadline:
+            time.sleep(0.01)
+        return mode_rows(path)
+    try:
+        assert [m for m, _ in wait(1)] == ['relay']  # the mode it started with
+        (tmp_path / 'policy.json').write_text('not json')
+        time.sleep(0.2)
+        assert watcher.is_alive() and len(mode_rows(path)) == 1
+        use(jail, monkeypatch, tmp_path, 'open')
+        assert wait(2)[-1] == ('open', digest(tmp_path / 'policy.json'))
+        assert watcher.is_alive()
+    finally:
+        stop.set()
+        watcher.join(5)
+    assert not watcher.is_alive()
+
+
+def test_a_mode_row_that_could_not_be_written_is_written_later(jail, monkeypatch, tmp_path):
+    relay = use(jail, monkeypatch, tmp_path, 'open')
+    path = tmp_path / 'shared.jsonl'
+    path.mkdir()
+    log = relay.ConnectionLog(path)
+    relay.note_mode(log)
+    path.rmdir()
+    relay.note_mode(log)
+    assert [m for m, _ in mode_rows(path)] == ['open']
+
+
+def test_the_mode_row_is_written_again_after_the_log_rotates(jail, monkeypatch, tmp_path):
+    """Open-mode tunnels can rotate the row out of both files; jail net mode needs it to see the switch is done."""
+    relay = use(jail, monkeypatch, tmp_path, 'open')
+    path = tmp_path / 'shared.jsonl'
+    log = relay.ConnectionLog(path, limit=400)
+    relay.note_mode(log)
+    for n in range(12):
+        log.write('open', n, 'example.com', 443)
+        relay.note_mode(log)
+    assert mode_rows(path)[-1] == ('open', digest(tmp_path / 'policy.json'))
+    assert [r['event'] for r in rows(path)][:2] == ['open', 'mode']  # right after the row that rotated the file
+
+
+def test_a_rotation_after_the_mode_write_does_not_lose_the_next_mode_row(jail, monkeypatch, tmp_path):
+    relay = use(jail, monkeypatch, tmp_path, 'open')
+    path = tmp_path / 'shared.jsonl'
+    log = relay.ConnectionLog(path, limit=200)
+    write_mode = log.write_mode
+
+    def write_and_rotate(*args):
+        written = write_mode(*args)
+        log.write('open', 1, 'example.com', 443)
+        return written
+
+    with monkeypatch.context() as patch:
+        patch.setattr(log, 'write_mode', write_and_rotate)
+        relay.note_mode(log)
+    assert not mode_rows(path)
+    relay.note_mode(log)
+    assert mode_rows(path) == [('open', digest(tmp_path / 'policy.json'))]
+
+
+# ---- jail net mode: the host's side -------------------------------------------------------------------
+
+
+def test_reconcile_keeps_a_switched_mode_and_a_reused_container_is_not_replaced(jail, shared, project, monkeypatch):
+    """ensure() reuses the container and republishes its policy; jail net allow refreshes it; neither undoes the
+    switch. Without a switch, the profile's mode is published as before."""
+    assert shared('relay', 'relay') == [] and compiled(shared.relay)['mode'] == 'relay'
+    jail.policy.publish(shared.relay, project, profile='w', mode='open')  # what jail net mode open did
+    before = compiled(shared.relay)['generated']
+    assert shared('relay', 'relay') == []  # no replacement reason
+    assert compiled(shared.relay)['mode'] == 'open' and compiled(shared.relay)['generated'] != before
+    monkeypatch.setattr(jail.network, 'live_policy_dirs', lambda p: [shared.relay])
+    jail.policy.deny(project, 'example.com')
+    jail.network.refresh_policy(project)
+    assert compiled(shared.relay)['mode'] == 'open' and {'host': 'example.com', 'port': 443} in compiled(shared.relay)['denies']
+
+
+class Terminal:
+    """network's sys at a terminal: stdin and stdout are TTYs; what it prints still goes to the captured stderr."""
+    stdin = SimpleNamespace(isatty=lambda: True)
+    stdout = SimpleNamespace(isatty=lambda: True, flush=lambda: None)
+
+    @property
+    def stderr(self):
+        return sys.stderr
+
+
+@pytest.fixture
+def live(jail, monkeypatch, project):
+    """A running shared container of profile w, started in w.start(mode). Its relay is simulated: when Jail checks that
+    the relay sees the policy (verify_mounted), the relay's own watcher reads it and logs a mode row, unless w.relay is
+    off. w.answers are the answers to the confirmation, each read with the project lock state recorded in w.asked."""
+    env, net, pol, relay_mod = jail.jail_env, jail.network, jail.policy, jail.relay
+    write(OPEN.replace('"open"', '"relay"'))
+    tag, name, relay = env.names(project)[:3]
+    base = env.DEFAULT_STATE / tag
+    w = SimpleNamespace(up={name, relay}, ids={name: 'agent-1'}, engine='mac', relay=True, answers=[], asked=[],
+                        mounts=['/run/relay-policy', '/run/relay-log'], started=None, folder=base / 'relay',
+                        name=name, relay_name=relay, tag=tag, during=None,
+                        top=subprocess.CompletedProcess((), 0, stdout='PID COMMAND\n1 sshd\n', stderr=''))
+
+    def inspect(n):
+        if n not in w.up:
+            return None
+        return {'Id': w.ids.get(n, n), 'State': {'Running': True},
+                'Config': {'Labels': {env.MODE_LABEL: w.started}},
+                'Mounts': [{'Destination': d} for d in w.mounts] if n == relay else []}
+    backend = SimpleNamespace(name='podman', identity=lambda: SimpleNamespace(identity=w.engine, connection='c'),
+                              top=lambda n, *c: w.top)
+    monkeypatch.setattr(env, 'inspect', inspect)
+    monkeypatch.setattr(env, 'backend', lambda: backend)
+    monkeypatch.setattr(net, 'running_containers', lambda engine, name=None, **k: [name] if name in w.up else [])
+    monkeypatch.setattr(net, 'legacy_containers', lambda infos: [])
+    log = pol.make_log_dir(project) / 'shared.jsonl'
+    monkeypatch.setattr(relay_mod, 'POLICY_PATH', w.folder / 'policy.json')
+    monkeypatch.setattr(net, 'MODE_WAIT', 0.3)
+
+    def mounted(directory, name, engine):
+        assert (directory, name) == (w.folder, relay)
+        if w.relay:
+            relay_mod.note_mode(w.connection_log)
+    monkeypatch.setattr(pol, 'verify_mounted', mounted)
+
+    def start(mode='relay'):
+        w.started = mode
+        (base / 'policy').mkdir(parents=True, exist_ok=True)
+        (base / 'policy/session.json').write_text(json.dumps({'profile': 'w', 'network_mode': mode}))
+        env.publish_policy(project, env.DEFAULT_STATE, (), 'w', mode)
+        if mode != 'none':
+            pol.note_engine(w.folder, backend)
+            w.connection_log = relay_mod.ConnectionLog(log)
+            relay_mod.note_mode(w.connection_log)  # the watcher's first row
+        return w
+
+    def answer(prompt):
+        w.asked.append(env.project_starting(tag))
+        if w.during:
+            w.during()
+            w.during = None
+        return w.answers.pop(0)
+    monkeypatch.setattr(jail.cli, 'drop_typed', lambda: None)
+    monkeypatch.setattr('builtins.input', answer)
+    w.start, w.log = start, log
+    w.mode = lambda: compiled(w.folder)['mode']
+    w.terminal = lambda: monkeypatch.setattr(net, 'sys', Terminal())
+    return w
+
+
+def net_mode(jail, monkeypatch, project, *words):
+    """The exit code, or 1 and the refusal on stderr, as the jail entry point reports a ValueError."""
+    monkeypatch.setattr(sys, 'argv', ['jail', 'net', 'mode', *words, '--project', str(project)])
+    try:
+        return jail.launcher.main()
+    except ValueError as exc:
+        print(f'jail: {exc}', file=sys.stderr)
+        return 1
+
+
+def test_switching_to_open_and_back_changes_only_the_policy(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    jail.policy.deny(project, 'denied.example.com')
+    jail.network.refresh_policy(project)
+    jail.relay.note_mode(live.connection_log)  # the watcher's next pass reads the refreshed file
+    assert net_mode(jail, monkeypatch, project, 'relay') == 0  # the refreshed file has its own row
+    assert 'already runs in relay mode' in capsys.readouterr().err
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 0
+    assert live.mode() == 'open' and 'now runs in open mode until its next start' in capsys.readouterr().err
+    assert mode_rows(live.log)[-1] == ('open', digest(live.folder / 'policy.json'))
+    relay = jail.relay
+    assert relay.decide('anything.example.com', 443)[1:] == (None, 'open')
+    assert relay.decide('denied.example.com', 443)[1] == 'destination denied'  # a deny still answers 403
+    session = json.loads((live.folder.parent / 'policy/session.json').read_text())
+    assert session['network_mode'] == 'relay'  # the start record stays, so no session is refused
+    assert net_mode(jail, monkeypatch, project, 'relay') == 0  # it only narrows: no question, no terminal
+    # The second relay row is the refresh's: the relay writes one for each policy file it reads.
+    assert live.mode() == 'relay' and [m for m, _ in mode_rows(live.log)] == ['relay', 'relay', 'open', 'relay']
+    assert 'now runs in relay mode\n' in capsys.readouterr().err
+    assert net_mode(jail, monkeypatch, project, 'relay') == 0
+    assert 'already runs in relay mode' in capsys.readouterr().err and len(mode_rows(live.log)) == 4
+
+
+def test_jail_net_mode_alone_says_what_runs_and_what_comes_next(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    net_mode(jail, monkeypatch, project, 'open', '--yes')
+    capsys.readouterr()
+    assert net_mode(jail, monkeypatch, project) == 0
+    assert capsys.readouterr().out == (
+        'started           relay\nlive              open (switched with jail net mode)\n'
+        'next start        relay (profile w)\n')
+    live.up.discard(live.relay_name)
+    assert net_mode(jail, monkeypatch, project) == 0
+    assert 'live              unknown: its relay is not running\n' in capsys.readouterr().out
+    live.up.clear()
+    assert net_mode(jail, monkeypatch, project) == 0
+    assert capsys.readouterr().out.startswith('shared container  not running\n')
+
+
+def test_jail_net_mode_alone_says_a_container_without_a_relay_runs(jail, monkeypatch, project, live, capsys):
+    live.start('none')
+    live.up.discard(live.relay_name)
+    assert net_mode(jail, monkeypatch, project) == 0
+    assert capsys.readouterr().out.startswith('started           none\nlive              none (no relay)\n')
+
+
+def setups():
+    def strict(w, jail, project):
+        write(OPEN.replace('"open"', '"relay"') + 'network_strict = true\n')
+
+    def narrowed(w, jail, project):
+        data = compiled(w.folder)
+        (w.folder / 'policy.json').write_text(json.dumps({**data, 'strict': True}))
+
+    def elsewhere(w, jail, project):
+        (w.folder / 'engines.json').write_text(json.dumps({'mac': 'c', 'linux': 'remote-box'}))
+
+    def unlogged(w, jail, project):
+        w.mounts.remove('/run/relay-log')
+
+    def older(w, jail, project):
+        (w.folder / 'relay-schema').write_text('3\n')
+
+    def stopped(w, jail, project):
+        w.up.clear()
+    return [
+        ('relay', 'open', stopped, r'is not running.*network_mode in config\.toml.*--network open --temp'),
+        ('relay', 'open', strict, 'strict'),
+        ('relay', 'open', narrowed, 'strict'),
+        ('none', 'open', None, 'started in none, so it has no relay'),
+        ('relay', 'none', None, 'none needs a container without a relay'),
+        ('open', 'relay', None, 'started in open mode; this version switches only containers that started in relay'),
+        ('relay', 'open', elsewhere, r'another Podman connection \(remote-box\).*--confirm-all-engines-stopped'),
+        ('relay', 'open', unlogged, 'Stop and start the project once'),
+        ('relay', 'open', older, 'Stop and start the project once'),
+    ]
+
+
+@pytest.mark.parametrize('started, target, damage, message', setups())
+def test_each_refusal_changes_nothing(jail, monkeypatch, project, live, capsys, started, target, damage, message):
+    live.start(started)
+    if damage:
+        damage(live, jail, project)
+    before = (live.folder / 'policy.json').read_bytes() if (live.folder / 'policy.json').exists() else None
+    assert net_mode(jail, monkeypatch, project, target, '--yes') == 1
+    assert re.search(message, capsys.readouterr().err)
+    assert ((live.folder / 'policy.json').read_bytes() if before is not None else None) == before
+
+
+def test_another_engine_on_record_refuses_the_switch_back_too(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 0
+    (live.folder / 'engines.json').write_text(json.dumps({'mac': 'c', '': None}))
+    assert net_mode(jail, monkeypatch, project, 'relay') == 1
+    assert 'one Jail could not identify' in capsys.readouterr().err and live.mode() == 'open'
+
+
+def test_open_mode_asks_at_a_terminal_and_nowhere_else(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    assert net_mode(jail, monkeypatch, project, 'open') == 1
+    assert 'needs a terminal; pass --yes' in capsys.readouterr().err and live.mode() == 'relay'
+    live.terminal()
+    live.answers += ['n']
+    assert net_mode(jail, monkeypatch, project, 'open') == 1
+    assert live.mode() == 'relay' and 'nothing was switched' in capsys.readouterr().err
+    live.answers += ['y']
+    assert net_mode(jail, monkeypatch, project, 'open') == 0 and live.mode() == 'open'
+    assert live.asked == [False, False]  # the question never holds the project lock
+    out = capsys.readouterr().out
+    assert 'any public hostname on port 443 that is not denied' in out and 'jail net log' in out
+    assert 'set network_mode = "open" under [profiles.w]' in out and "returns to the profile's mode (relay)" in out
+
+
+def test_the_confirmation_lists_what_runs_escaped_and_says_when_it_cannot(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    live.terminal()
+    jail.jail_env.set_remote(jail.jail_env.DEFAULT_STATE, project, {'claude'})
+    live.top = subprocess.CompletedProcess((), 0, stdout='PID COMMAND\n1 sshd\n42 claude\n43 evil\x1b[2J\n', stderr='')
+    live.answers += ['n']
+    net_mode(jail, monkeypatch, project, 'open')
+    out = capsys.readouterr().out
+    assert '42  claude' in out and 'evil\\x1b[2J' in out and '\x1b' not in out
+    assert 'Remote Control: claude' in out and 'Desktop apps:   off' in out
+    live.top = subprocess.CompletedProcess((), 1, stdout='', stderr='no such container')
+    live.answers += ['n']
+    net_mode(jail, monkeypatch, project, 'open')
+    assert 'Running in it: process list unavailable' in capsys.readouterr().out
+
+
+def test_what_changed_during_the_question_is_checked_again_under_the_lock(jail, monkeypatch, project, live, capsys):
+    """A replaced container is asked about again; one that turned strict meanwhile is refused after the answer."""
+    live.start('relay')
+    live.terminal()
+    live.answers += ['y', 'y']
+    live.during = lambda: live.ids.update({live.name: 'agent-2'})
+    assert net_mode(jail, monkeypatch, project, 'open') == 0
+    assert live.answers == [] and 'changed while you were asked' in capsys.readouterr().err
+    assert net_mode(jail, monkeypatch, project, 'relay') == 0
+    live.answers += ['y']
+    live.during = lambda: write(OPEN.replace('"open"', '"relay"') + 'network_strict = true\n')
+    assert net_mode(jail, monkeypatch, project, 'open') == 1
+    assert 'strict' in capsys.readouterr().err and live.mode() == 'relay'
+
+
+def test_a_relay_that_does_not_confirm_is_reported(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    live.relay = False
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 1
+    err = capsys.readouterr().err
+    assert 'published, but the relay has not confirmed it' in err and live.mode() == 'open'
+    assert 'may already allow open-mode traffic' in err and 'jail net mode relay' in err
+
+
+def test_a_switch_the_relay_never_confirmed_is_not_taken_for_done(jail, monkeypatch, project, live, capsys):
+    """The published policy says open. A retry waits for the relay's row for that policy."""
+    live.start('relay')
+    live.relay = False
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 1
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 1
+    assert 'already runs in open mode' not in capsys.readouterr().err
+    live.relay = True
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 0
+    assert 'now runs in open mode' in capsys.readouterr().err
+    assert mode_rows(live.log)[-1] == ('open', digest(live.folder / 'policy.json'))
+    assert net_mode(jail, monkeypatch, project, 'open') == 0  # done: no question, so no terminal needed
+    assert 'already runs in open mode' in capsys.readouterr().err
+
+
+def test_a_strict_refusal_names_the_mode_the_relay_runs_in(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 0
+    write(OPEN.replace('"open"', '"relay"') + 'network_strict = true\n')
+    assert net_mode(jail, monkeypatch, project, 'relay') == 1
+    assert 'leaves it as it is, in open mode' in capsys.readouterr().err
+
+
+def test_a_refusal_comes_before_asking_for_a_terminal(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    live.up.clear()
+    assert net_mode(jail, monkeypatch, project, 'open') == 1
+    err = capsys.readouterr().err
+    assert 'is not running' in err and 'terminal' not in err
+
+
+def test_an_older_mode_row_never_confirms_a_switch(jail, monkeypatch, project, live, capsys):
+    """A row for open mode from an earlier switch is of another policy."""
+    live.start('relay')
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 0
+    assert net_mode(jail, monkeypatch, project, 'relay') == 0
+    live.relay = False
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 1
+
+
+def test_a_row_of_another_policy_never_makes_a_retry_done(jail, monkeypatch, project, live, capsys):
+    """The log outlives each relay: an open row of another file is no answer for the policy published now."""
+    live.start('relay')
+    live.relay = False
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 1
+    live.connection_log.write_mode('open', '0' * 64)
+    capsys.readouterr()
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 1
+    assert 'already runs in open mode' not in capsys.readouterr().err
+
+
+def test_a_profile_that_turns_strict_during_the_switch_is_refused_after_it(jail, monkeypatch, project, live, capsys):
+    """config.toml has no lock: a strict profile compiles relay mode, and the command says so instead of waiting."""
+    live.start('relay')
+    real = jail.policy.publish
+
+    def publish(*a, **k):
+        write(OPEN.replace('"open"', '"relay"') + 'network_strict = true\n')
+        return real(*a, **k)
+    monkeypatch.setattr(jail.policy, 'publish', publish)
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 1
+    assert 'turned strict (network_strict) while Jail switched it, so the relay stays in relay mode' in (
+        capsys.readouterr().err)
+
+
+def test_a_profile_that_turns_strict_during_a_switch_back_still_ends_in_relay_mode(jail, monkeypatch, project, live,
+                                                                                    capsys):
+    live.start('relay')
+    assert net_mode(jail, monkeypatch, project, 'open', '--yes') == 0
+    real = jail.policy.publish
+
+    def publish(*a, **k):
+        write(OPEN.replace('"open"', '"relay"') + 'network_strict = true\n')
+        return real(*a, **k)
+    monkeypatch.setattr(jail.policy, 'publish', publish)
+    assert net_mode(jail, monkeypatch, project, 'relay') == 0
+    assert live.mode() == 'relay' and 'now runs in relay mode' in capsys.readouterr().err
+
+
+def test_the_containers_label_says_which_mode_it_started_in(jail, monkeypatch, project, live, capsys):
+    """Without a readable start record, started_mode guesses relay; the running container's label does not guess."""
+    live.start('open')
+    (live.folder.parent / 'policy/session.json').unlink()
+    assert net_mode(jail, monkeypatch, project, 'relay') == 1
+    assert 'started in open mode' in capsys.readouterr().err and live.mode() == 'open'
+
+
+def test_a_relay_replaced_during_the_question_is_asked_about_again(jail, monkeypatch, project, live, capsys):
+    live.start('relay')
+    live.terminal()
+    live.answers += ['y', 'y']
+    live.during = lambda: live.ids.update({live.relay_name: 'relay-2'})
+    assert net_mode(jail, monkeypatch, project, 'open') == 0
+    assert live.answers == [] and 'changed while you were asked' in capsys.readouterr().err

@@ -678,6 +678,14 @@ def test_a_move_asks_the_recorded_engine_and_the_selected_one(env, tmp_path, mon
     assert seen and not {'JAIL_PODMAN_CONNECTION', 'CONTAINER_CONNECTION', 'CONTAINER_HOST'} & set(seen)
 
 
+def test_the_local_engine_stays_local_off_wsl(env, monkeypatch):
+    """Confirming that every engine stopped probes the local engine even when Podman's default one is remote."""
+    commands = []
+    monkeypatch.setattr(env.subprocess, 'run', lambda command, **k: commands.append(command))
+    env.engine_on(None, local=True).run('ps')
+    assert commands[-1][1:] == ['--remote=false', 'ps']
+
+
 def test_a_move_is_refused_when_the_engine_cannot_answer(env, tmp_path, fake_engine):
     old = folder(tmp_path, 'api')
     prepare(env, old)

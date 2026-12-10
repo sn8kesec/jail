@@ -3,10 +3,13 @@
 The policy lives in a directory mounted read-only (/run/relay-policy/policy.json) so that the host's atomic
 replacement is seen here: a bind-mounted single file would keep its old inode. It is re-read whenever it
 changes; a malformed policy denies everything. Denials are written to stderr as one JSON line with only host,
-port and reason, for `jail net blocked`. In open mode the relay also logs each tunnel it allows, for `jail net
-log`, in a host folder mounted for it alone.
+port and reason, for `jail net blocked`. With --log, in a host folder mounted for it alone, the relay logs each tunnel
+it admits in open mode and the mode of each policy file it reads, for `jail net log`. Whether a tunnel is logged is decided
+when the relay admits it: one admitted in relay mode stays unlogged after a switch to open, and one admitted in open
+mode gets its close row also after a switch back.
 """
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -31,7 +34,7 @@ SPECIAL = tuple(ipaddress.ip_network(cidr) for cidr in ('192.88.99.0/24', '3ffe:
 IDLE = 600  # seconds a tunnel may carry nothing, or a peer read nothing, before it's closed
 LABEL = re.compile(r'[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?')
 LOG_BYTES = 5 * 1024 * 1024  # each relay keeps this much in its log and the same again in one older file
-_cache = {'key': None, 'policy': None}
+_cache = {'key': None, 'policy': None, 'digest': None}
 _lock = threading.Lock()
 
 
@@ -76,15 +79,23 @@ def matching(host):
 
 def current_policy():
     """The current policy, as parse returns it; raises ValueError if it can't be trusted."""
+    return policy_state()[0]
+
+
+def policy_state():
+    """(the current policy as parse returns it, the SHA-256 of the file it was read from); raises ValueError if it
+    can't be trusted. The host compares that digest with the policy it published (jail net mode)."""
     path = POLICY_PATH
     try:
         info = path.stat()
         key = (info.st_ino, info.st_mtime_ns, info.st_size)
         with _lock:
             if _cache['key'] != key:
-                _cache['policy'] = parse(json.loads(path.read_text()))
+                data = path.read_bytes()
+                _cache['policy'] = parse(json.loads(data))
+                _cache['digest'] = hashlib.sha256(data).hexdigest()
                 _cache['key'] = key
-            return _cache['policy']
+            return _cache['policy'], _cache['digest']
     except (OSError, ValueError, KeyError, TypeError) as exc:
         with _lock:
             _cache['key'] = None
@@ -104,28 +115,28 @@ def public_name(host):
 
 
 def decide(host, port, now=None):
-    """(whether private addresses are allowed, None) for an allowed destination, else (None, the reason). A deny
-    comes before every way a destination can be allowed."""
+    """(whether private addresses are allowed, None, mode) for an allowed destination, else (None, the reason, mode),
+    where mode is that of the policy read for it. A deny comes before every way a destination can be allowed."""
     mode, rules, denies = current_policy()
     # Only a well-formed name has subdomain rules, so nothing long or odd is taken apart; an exact rule needs no form.
     names = matching(host) if public_name(host) else [host]
     if any((name, port) in denies for name in names):
-        return None, 'destination denied'
+        return None, 'destination denied', mode
     for name in names:
         if (name, port) not in rules:
             continue
         private, expires = rules[name, port]
         try:
             if expires is None or (time.time() if now is None else now) < float(expires):
-                return private, None
+                return private, None, mode
         except (TypeError, ValueError) as exc:
             raise ValueError('policy unavailable') from exc
     if mode == 'open':
         if not public_name(host):
-            return None, 'not a public hostname'
+            return None, 'not a public hostname', mode
         if port == 443:
-            return False, None
-    return None, 'destination denied'
+            return False, None, mode
+    return None, 'destination denied', mode
 
 
 def live_rule(host, port, now=None):
@@ -151,6 +162,7 @@ class ConnectionLog:
 
     def __init__(self, path, limit=LOG_BYTES):
         self.path, self.limit, self.lock = Path(path), limit, threading.Lock()
+        self.last_mode = None
 
     def open(self):
         fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -161,22 +173,61 @@ class ConnectionLog:
         return fd, info.st_size
 
     def write(self, event, tunnel, host, port, **counts):
+        self.append(
+            lambda: {'event': event, 'tunnel': tunnel, 'time': int(time.time()), 'host': host, 'port': port, **counts}
+        )
+
+    def write_mode(self, mode, digest):
+        """A row for the policy mode the relay now reads, and the SHA-256 of that policy file. True once written."""
+        return self.append(
+            lambda: {'time': int(time.time()), 'event': 'mode', 'mode': mode, 'policy': digest}, mode_row=(mode, digest)
+        )
+
+    def append(self, make, mode_row=None):
+        """One row, made under the lock so rows go in time order, and the only place the files rotate."""
         try:
             with self.lock:
-                row = {'event': event, 'tunnel': tunnel, 'time': int(time.time()), 'host': host, 'port': port, **counts}
-                line = (json.dumps(row) + '\n').encode()
+                if mode_row is not None and mode_row == self.last_mode:
+                    return True
+                line = (json.dumps(make()) + '\n').encode()
                 fd, size = self.open()
                 if size and size + len(line) > self.limit:
                     os.close(fd)
                     os.replace(self.path, self.path.with_name(self.path.name + '.1'))
+                    self.last_mode = None  # The watcher must write a mode row into the new file.
                     fd, _ = self.open()
                 try:
                     os.write(fd, line)
                 finally:
                     os.close(fd)
+                if mode_row is not None:
+                    self.last_mode = mode_row
+            return True
         except OSError as exc:
             sys.stderr.write(json.dumps({'event': 'log failed', 'error': str(exc)}) + '\n')
             sys.stderr.flush()
+            return False
+
+
+def note_mode(log):
+    """Write a mode row when the policy file differs from the one the last row recorded: jail net mode looks for the
+    row of the very file it published, and a refresh in the same mode writes a new file. A policy that can't be read
+    writes nothing (the relay refuses all traffic meanwhile), and the next readable one is compared again; so is a
+    row that could not be written."""
+    try:
+        (mode, _, _), digest = policy_state()
+    except ValueError:
+        return
+    log.write_mode(mode, digest)
+
+
+def watch_mode(log, stop):
+    """Once a second until stop is set: the first row records the mode the relay started with. A switch and back within
+    a second can go unrecorded; jail net mode waits for its own row and reports a timeout then."""
+    while True:
+        note_mode(log)
+        if stop.wait(RECHECK):
+            return
 
 
 def address_denial(address, private):
@@ -204,15 +255,21 @@ def address_denial(address, private):
 
 def permitted(host, port, address):
     """A policy that cannot be read counts as a deny."""
+    return admit(host, port, address)[0]
+
+
+def admit(host, port, address):
+    """(whether the tunnel may go on, the mode of the policy that said so, None when it could not be read), from one
+    read of the policy. Callers that only need the first use permitted: a tuple is always true."""
     try:
-        rule = live_rule(host, port)
-        return rule is not None and address_denial(address, rule) is None
+        rule, _, mode = decide(host, port)
     except ValueError:
-        return False
+        return False, None
+    return rule is not None and address_denial(address, rule) is None, mode
 
 
 def resolve(host, port):
-    rule, refused = decide(host, port)
+    rule, refused, _ = decide(host, port)
     if refused:
         raise ValueError(refused)
     try:
@@ -367,11 +424,13 @@ class Relay(socketserver.BaseRequestHandler):
                 record(host, port, str(exc))
                 return
             # Reading the hello can take up to the 5-second timeout: a deny that arrived meanwhile must stop the
-            # first byte too, as the loop below stops every later one.
-            if not permitted(host, port, address):
+            # first byte too, as the loop below stops every later one. This read also decides whether the tunnel is
+            # logged: only a tunnel admitted in open mode is, whatever the mode becomes while it runs.
+            admitted, mode = admit(host, port, address)
+            if not admitted:
                 record(host, port, 'revoked')
                 return
-            if self.server.log:
+            if self.server.log and mode == 'open':
                 tunnel = uuid.uuid4().hex[:12]
                 self.server.log.write('open', tunnel, host, port)
             # Non-blocking from here on: a send to a peer that stops reading waits in select(), which wakes at
@@ -456,7 +515,13 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="The allowlist relay for one Jail agent container.")
     parser.add_argument("--client", required=True, type=ipaddress.ip_address, help="the agent container's address")
-    parser.add_argument("--log", type=ConnectionLog, help="the file allowed tunnels are logged to (open mode)")
+    parser.add_argument(
+        "--log",
+        type=ConnectionLog,
+        help="the file tunnels admitted in open mode, and the mode of each policy read, are logged to",
+    )
     args = parser.parse_args()
+    if args.log:
+        threading.Thread(target=watch_mode, args=(args.log, threading.Event()), daemon=True).start()
     with Server(("0.0.0.0", 3128), Relay, clients={str(args.client)}, log=args.log) as server:
         server.serve_forever()

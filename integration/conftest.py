@@ -167,6 +167,8 @@ def project():
     yield path
     run('jail', 'stop', str(path))
     shutil.rmtree(path, ignore_errors=True)
+    # Every shared relay keeps a connection log, relay mode too.
+    shutil.rmtree(Path.home() / '.local/share/jail/net-logs' / names(path)['tag'], ignore_errors=True)
 
 
 def ssh_options(project):
@@ -302,6 +304,8 @@ def shared_project():
     yield path
     run('jail', 'stop', str(path))
     shutil.rmtree(path, ignore_errors=True)
+    # Every shared relay keeps a connection log, relay mode too.
+    shutil.rmtree(Path.home() / '.local/share/jail/net-logs' / names(path)['tag'], ignore_errors=True)
 
 
 @pytest.fixture(scope='module')

@@ -133,6 +133,15 @@ install_uv() { # install_uv URL SHA-256
   return "$status"
 }
 
+wsl_native_python() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  wsl_python_target="$(/usr/bin/readlink -f -- "$1" 2>/dev/null)" || return 1
+  wsl_root_mount="$(/usr/bin/findmnt -krno ID,FSTYPE -T / 2>/dev/null)" || return 1
+  case "$wsl_root_mount" in *' ext4') ;; *) return 1 ;; esac
+  wsl_python_mount="$(/usr/bin/findmnt -krno ID,FSTYPE -T "$wsl_python_target" 2>/dev/null)" || return 1
+  [ "$wsl_python_mount" = "$wsl_root_mount" ]
+}
+
 # Which Python 3.12+ is available. Direct-root runs search only system and root-owned locations.
 find_python() {
   for where in ${JAIL_PYTHON:+"$JAIL_PYTHON"} $PYTHON_CANDIDATES "$HOME/.local/bin/python3.12"; do
@@ -140,6 +149,10 @@ find_python() {
     case "$where" in /*) ;; *) continue ;; esac
     venv="${VIRTUAL_ENV:-/-}" conda="${CONDA_PREFIX:-/-}"
     case "$where" in "${venv%/}"/*|"${conda%/}"/*) continue ;; esac
+    if [ "${WSL:-0}" = 1 ]; then
+      wsl_native_python "$where" || continue
+      where="$wsl_python_target"
+    fi
     if [ -f "$where" ] && [ -x "$where" ] && "$where" -I -c 'import sys;sys.exit(sys.version_info<(3,12))' 2>/dev/null; then
       echo "$where"; return 0
     fi
@@ -322,7 +335,26 @@ main() {
   ID=unknown VERSION_ID=
   if [ "$SYSTEM" = Linux ]; then ID="$(os_field ID)"; VERSION_ID="$(os_field VERSION_ID)"; ID="${ID:-unknown}"; fi
   WSL=0
-  if [ "$SYSTEM" = Linux ] && PATH="$PRIVILEGED_PATH" command grep -qi microsoft /proc/version 2>/dev/null; then WSL=1; fi
+  if [ "$SYSTEM" = Linux ] && [ -r /proc/sys/kernel/osrelease ] && IFS= read -r jail_kernel < /proc/sys/kernel/osrelease; then
+    case "$jail_kernel" in
+      *[Mm]icrosoft*[Ww][Ss][Ll]2*) WSL=1 ;;
+      *[Mm]icrosoft*) say "Jail needs WSL 2. Check wsl --list --verbose in Windows."; return 1 ;;
+    esac
+  fi
+  if [ "$WSL" = 1 ]; then
+    if [ "$ID:$VERSION_ID:$MACHINE" != ubuntu:24.04:x86_64 ]; then
+      say "Jail on Windows needs Ubuntu 24.04 on x64 WSL 2"
+      return 1
+    fi
+    if ! IFS= read -r jail_init < /proc/1/comm || [ "$jail_init" != systemd ]; then
+      say "WSL needs systemd as PID 1. Set [boot] systemd=true in /etc/wsl.conf and restart the distribution."
+      return 1
+    fi
+    if [ -n "${JAIL_PYTHON:-}" ] && ! wsl_native_python "$JAIL_PYTHON"; then
+      say "WSL needs a Linux Python on the distribution filesystem. Unset JAIL_PYTHON or choose a native interpreter."
+      return 1
+    fi
+  fi
   case "$SYSTEM:$ID" in
     Darwin:*) say "macOS $(sw_vers -productVersion 2>/dev/null || echo)" ;;
     Linux:ubuntu|Linux:debian|Linux:fedora) say "$ID $VERSION_ID$( [ "$WSL" = 1 ] && echo ' (WSL2: best effort)')" ;;
@@ -375,6 +407,9 @@ main() {
     command -v podman >/dev/null 2>&1 || MISSING="$MISSING podman"
     if [ "$MANAGER" = apt-get ]; then
       command -v newuidmap >/dev/null 2>&1 || MISSING="$MISSING uidmap"  # rootless Podman's ID mapping
+      if [ "$WSL" = 1 ] && { [ ! -x /usr/bin/ssh ] || [ ! -x /usr/bin/ssh-keygen ]; }; then
+        MISSING="$MISSING openssh-client"
+      fi
       if ! find_python >/dev/null && [ "$ID" = ubuntu ]; then MISSING="$MISSING python3"; fi
       if [ "$NEED_UV" = 1 ] && ! command -v curl >/dev/null 2>&1; then MISSING="$MISSING curl ca-certificates"; fi
     elif [ "$MANAGER" = dnf ]; then

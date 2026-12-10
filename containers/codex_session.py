@@ -158,7 +158,8 @@ def session_setting(name):
 
 def relay_names():
     """The relay's names in this container's own hosts file (--add-host): agent-proxy, and agent-proxy-open when it was
-    started in open mode. None without a relay. A start on another engine can rewrite the project's settings file."""
+    started in open mode, which changes nothing here any more. None without a relay. Read from the hosts file because a
+    start on another engine can rewrite the project's settings file."""
     try:
         rows = [line.partition('#')[0].split()[1:] for line in Path('/etc/hosts').read_text().splitlines()]
     except (OSError, ValueError):
@@ -184,8 +185,10 @@ def enter(argv):
     if not relay:  # sshd sets these for every session (codex-sshd.conf), and there is no relay to name
         for key in ('HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'NO_PROXY'):
             os.environ.pop(key, None)
-    if 'agent-proxy-open' in relay:
-        os.environ['NODE_USE_ENV_PROXY'] = '1'  # without it, Node's own fetch never asks the relay
+    if 'agent-proxy' in relay:
+        # Without it, Node's own fetch never asks the relay. In both modes: jail net mode can switch a running relay,
+        # and a session keeps its environment, so in relay mode it gets 403 from the relay instead of no route.
+        os.environ['NODE_USE_ENV_PROXY'] = '1'
     os.environ.update(common().provider_env())
     os.environ.update(client().git_env(os.environ))  # with the GitHub broker: git asks it
     if argv[:1] == ['--'] and argv[1:]:

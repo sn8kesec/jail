@@ -1171,7 +1171,7 @@ def test_a_plugin_updated_while_enable_waited_is_not_enabled(host, jail, tmp_pat
 def test_a_rollback_to_a_version_without_the_setting_is_refused(jail, monkeypatch):
     old = jail.install.controller_dir() / 'old/containers'
     old.mkdir(parents=True)
-    for name in ('config.py', 'policy.py', 'paths.py', 'engine.py', 'podman.py', 'hosttools.py', 'presets.json'):
+    for name in ('config.py', 'policy.py', 'paths.py', 'engine.py', 'podman.py', 'hosttools.py', 'wsl.py', 'presets.json'):
         shutil.copy(ROOT / 'containers' / name, old / name)
     configure('[profiles.w]\nplugins = ["hello"]\n')
     jail.launcher.readable_config('old')

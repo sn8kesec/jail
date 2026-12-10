@@ -86,6 +86,7 @@ jobs:
           (needs.decide.result != 'success' || needs.decide.outputs.run != 'false'))
       )
     runs-on: ubuntu-24.04
+    # The suite takes about 55 minutes on a hosted runner; the limit only stops a hung run.
     timeout-minutes: 75
     permissions:
       contents: read
