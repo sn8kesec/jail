@@ -1,124 +1,60 @@
 # Jail
 
-Jail runs AI coding agents (Claude Code and Codex) inside rootless Podman containers. Each project gets a hardened container with a read-only root filesystem, a writable bind mount for that project directory, a persistent profile home (or an isolated project home when using the GitHub App broker), and an allowlisted HTTPS egress relay. Host credentials, SSH keys, shell history, and other projects stay outside the container.
+Jail runs Claude Code and Codex inside rootless Podman containers with a read-only root filesystem, dropped Linux capabilities, and an allowlisted HTTPS egress relay. Host credentials, SSH keys, shell history, and other projects stay outside the container.
 
-Jail is designed for operators and developers who want to run coding agents in auto mode without exposing the rest of their workstation. You can use it from the terminal or connect Claude Desktop, the ChatGPT app, and T3 Code Desktop to the same project container over a loopback SSH bridge.
+The project folder you open is mounted writable inside the container, so the agent can edit and delete files in it. By default, every project using the same profile shares one persistent home directory (`~/.local/share/jail/homes/<profile>`), including sign-ins, settings, hooks, and history; create separate profiles across trust boundaries ([Profiles](wiki/Profiles.md#profiles-and-account-isolation)). Projects bound to the GitHub App broker get a home of their own, `--temp` runs use a separate home volume that stays between runs unless you pass `--fresh-home`, and open network mode replaces the allowlist with any public HTTPS host.
 
-## Table of contents
+## Ubuntu 24.04 setup
 
-- [Requirements](#requirements)
-- [Quick start](#quick-start)
-- [How it works](#how-it-works)
-- [Common commands](#common-commands)
-- [Documentation](#documentation)
-- [Verification and contributing](#verification-and-contributing)
-- [License](#license)
+Prerequisites: a normal (non-root) user, Git, Python 3.12+, rootless Podman with `uidmap` and subordinate IDs, `openssh-client`, network access, and a browser on the same machine. `install.sh` installs Git, Podman, Python and `uidmap` if they are missing, but not `openssh-client` outside WSL, so on a minimal Ubuntu run `sudo apt-get install -y openssh-client` first.
 
-## Requirements
+Before installing, decide whether to lift Ubuntu's unprivileged user-namespace restriction (`--lift-apparmor-userns`). Every Jail container checks Codex's sandbox before it starts, so while the restriction is active on the machine that runs Podman, no container starts, for Claude Code either, even though `jail doctor` passes. See [Ubuntu 24.04 and AppArmor](wiki/Setup.md#ubuntu-2404-and-apparmor) for the host-wide opt-in and how to undo it.
 
-- macOS (with a Podman machine), Ubuntu 24.04, Debian 12, or Fedora 41
-- Python 3.12 or newer
-- Git
-- Rootless Podman
+Install outside any project folder an agent will open, either from the `v0.2.2` release archive ([Setup](wiki/Setup.md#standard-installation) has the download and extract commands) or from a Git clone (`sudo apt-get install -y git && git clone https://github.com/sn8kesec/jail.git ~/jail && ~/jail/install.sh`; Ubuntu Desktop does not include Git). Add `--lift-apparmor-userns` if you opted in. The archive route still needs Git and network access, because `install.sh` fetches the recorded commit. During `jail setup`, before the installer finishes with `jail doctor`, type `standard` at the template prompt (pressing Enter selects `research`).
 
-On Linux with SELinux enforcing, the default home directory labels can prevent the container from writing its profile. This configuration is unqualified. Other Linux distributions and WSL2 are best effort. The bootstrap script installs missing prerequisites on supported platforms.
+## First run
 
-## Quick start
-
-Clone Jail into a directory outside any project you plan to open with an agent, then run the installer. The installer prints each step and asks before running it.
+Open a new terminal if `~/.local/bin` was not on `PATH` yet, verify the install, and create one disposable project folder to try it in:
 
 ```sh
-# 1. Clone outside your agent-writable projects
-git clone https://github.com/sn8kesec/jail.git ~/jail
-
-# 2. Install prerequisites, stage the read-only controller, and build the image
-~/jail/install.sh
-```
-
-To install a specific release, extract its source archive and run `sh install.sh` inside the extracted folder. The installer fetches the commit recorded in the archive and checks out that revision. Run `jail --version` and `jail doctor` to check the installation. To upgrade a pinned installation, run the installer from the next release archive. For a downgrade, stop each shared project on every Podman connection where it runs. Then use the installed command, `jail rollback` or `jail setup --from /path/to/older-checkout`. An installer shipped before 0.2.0 cannot convert the newer profile layout.
-
-When upgrading from 0.1.0, profiles with no explicit Codex approval reviewer switch from human to automatic review. To keep human review, set `approvals_reviewer = "user"` at the top level of the profile's `~/.codex/config.toml`. An explicit reviewer selection is preserved. See [Profiles](wiki/Profiles.md) for the profile settings.
-
-Open a new terminal when setup finishes so `~/.local/bin` is on your `PATH`. From inside a project directory you want to test on, launch an agent:
-
-```sh
-# Start the project's shared container and open Claude Code
-jail claude -i
-
-# Start or attach to the same container with Codex
-jail codex -i
-
-# Open an interactive shell in the container
-jail shell
-
-# Register the project for Claude Desktop, ChatGPT, or T3 Code Desktop over SSH
-jail claude --apps
-```
-
-Run the host commands above to sign in once per profile: use `/login` inside Claude Code, run `jail codex -i` or `jail codex --login` from the host for Codex browser sign-in, and run `jail shell` from the host followed by `github-login` inside the container for GitHub. Sign-ins are saved in the profile's home directory on the host, so they persist across container restarts and image updates.
-
-## How it works
-
-Each project gets a shared container that Claude Code, Codex, and connected desktop apps use together. The container mounts your project folder directly, so edits appear immediately in your local working tree.
-
-| Component | Role |
-| --- | --- |
-| Agent container | Rootless Podman container with a read-only root filesystem, dropped Linux capabilities, and no direct external network. Codex also runs its inner sandbox inside the container. |
-| Egress relay | Sidecar container on an internal network that inspects CONNECT requests and TLS SNI against a per-project allowlist. No TLS interception. |
-| Profiles | Host-side home directories (`~/.local/share/jail/homes/<profile>`) that keep tool sign-ins, settings, and history separate across different accounts or trust boundaries. |
-| Installed controller | Read-only snapshot staged by `jail setup`. Host commands and saved desktop SSH entries run from this installed copy instead of a live checkout. |
-| Optional integrations | Per-project loopback SSH bridge for desktop apps (`--apps`), a scoped GitHub App token broker (`jail github`), and Remote Control (`--remote`). |
-
-## Common commands
-
-```sh
-# Check runtime readiness, Podman health, and sign-in status
+jail --version
 jail doctor
-
-# See what is running for the current project
-jail status
-
-# Stop the project container (keeps profile sign-ins on disk)
-jail stop
-
-# Run a separate one-off container without touching the shared container
-jail claude . --temp -i
-
-# Allow a host for 2 hours or block a default destination live
-jail net allow api.example.com --for 2h
-jail net deny registry.npmjs.org
-
-# Inspect effective network rules and recent relay refusals
-jail net show
-jail net blocked
-
-# Update to the latest commit on the tracked upstream branch, or roll back
-jail update
-jail rollback
+mkdir -p ~/jail-try && cd ~/jail-try && pwd
 ```
 
-Run `jail --help` for the full command list.
+Jail mounts the current folder writable, so run the next commands only after `pwd` printed the new folder:
+
+```sh
+jail claude -i             # run /login inside Claude
+jail codex --login         # sign in via browser; it exits non-zero if sign-in failed
+jail doctor                # lists any tool that still needs a sign-in
+jail codex -i
+jail claude -i -- --help   # pass agent options after --
+
+# After exiting the tool:
+jail status
+jail stop
+```
+
+Running `jail claude` or `jail codex` without `-i` starts the container and returns to your shell without opening the tool. For upgrades, rollbacks, and engine recovery, see [Updating and rolling back](wiki/Setup.md#updating-and-rolling-back).
+
+Platforms: [Ubuntu 24.04](wiki/Setup.md#ubuntu-2404-and-apparmor) is the tested path; [WSL 2](wiki/Setup.md#windows-11-and-wsl-2) is best-effort and not yet qualified on Windows; [native Windows](wiki/Setup.md#native-windows-diagnostics) has diagnostics only; [Mac](wiki/Setup.md#macos) is secondary.
 
 ## Documentation
 
-Full guides live in the [wiki](wiki/Home.md):
-
-- [Setup and updates](wiki/Setup.md) covers installation, platform notes, `jail doctor`, updates, and rollbacks.
-- [Projects, profiles, and sign-ins](wiki/Profiles.md) explains shared vs. temporary containers, profile isolation, and tool sign-ins.
-- [Configuration](wiki/Configuration.md) documents `~/.config/jail/config.toml`, profile defaults, provider files, and resource limits.
+- [Wiki home](wiki/Home.md) gives a short overview and the guide index.
+- [Setup and updates](wiki/Setup.md) covers installation, AppArmor opt-in and undo, platform notes, `jail doctor`, updates, rollbacks, and recovery.
+- [Projects, profiles, and sign-ins](wiki/Profiles.md) explains shared vs. temporary containers, profile isolation, tool sign-ins, and Claude privacy settings.
+- [Configuration](wiki/Configuration.md) documents `~/.config/jail/config.toml`, profile defaults, provider files, worktrees, custom images, and plugins.
 - [Network rules](wiki/Network.md) covers the egress relay, presets, live allow/deny rules, and temporary network modes.
 - [Desktop apps](wiki/Desktop-apps.md) walks through connecting Claude Desktop, the ChatGPT app, and T3 Code Desktop over SSH.
 - [GitHub](wiki/GitHub.md) covers ordinary `gh` login and the optional GitHub App broker for scoped, short-lived tokens.
 - [Remote Control](wiki/Remote-Control.md) explains driving a Jail session from claude.ai/code, the Claude app, or the ChatGPT app.
 - [Security model](wiki/Security.md) details the isolation boundaries, trust assumptions, and explicit non-goals.
-- [Roadmap](wiki/Roadmap.md) lists planned work, in rough order.
+- [Roadmap](wiki/Roadmap.md) lists current status, platform gaps, experimental features and planned work.
 
-## Verification and contributing
+## Verification and license
 
 - [Verification](VERIFICATION.md) lists what the offline test suite, rootless Podman integration suite, and bootstrap checks verify.
 - [Contributing](CONTRIBUTING.md) explains how to run the fast and container test suites locally and preview wiki changes.
-- [Git workflow defaults](git-workflow/README.md) and [Claude Code status line](statusline/README.md) document the standalone helper kits included in the image.
-
-## License
-
-Released under the [MIT License](LICENSE). Pinned third-party packages retain their upstream licenses; image builds fetch base images and CLI tools from their distributors.
+- Released under the [MIT License](LICENSE).

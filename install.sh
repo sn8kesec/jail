@@ -22,7 +22,7 @@ step and asks before running it, clones Jail if it isn't run from a checkout, th
 `jail doctor`. Questions are read from the terminal (/dev/tty), so they work when the script is piped in.
 With no terminal it only lists the steps and exits 1, unless --yes is given.
 
-Supported: macOS (primary), Ubuntu 24.04, Debian 12 and Fedora 41 (checked in CI); WSL2 is best effort.
+Supported: Ubuntu 24.04 (the tested path); macOS (secondary), Debian 12 and Fedora 41; WSL2 is best effort.
 
 Options:
   --yes             run steps without asking; AppArmor changes still need their own flag
@@ -291,7 +291,7 @@ main() {
   fi
   local_bin_on_path=0
   case ":$incoming_path:" in *":${HOME%/}/.local/bin:"*) local_bin_on_path=1 ;; esac
-  YES=0 DRY=0 PREREQS_ONLY=0 LIFT_USERNS=0 UNDO_USERNS=0
+  YES=0 DRY=0 PREREQS_ONLY=0 LIFT_USERNS=0 UNDO_USERNS=0 USERNS_BLOCKED=0
   DIR="${HOME}/jail"
   EXPLICIT_REPO=0 EXPLICIT_DIR=0
   REPO=https://github.com/sn8kesec/jail.git
@@ -462,7 +462,7 @@ main() {
           change_apparmor "Lift Ubuntu's restriction on unprivileged user namespaces for the whole machine, permanently (Codex's sandbox in Jail needs it; with sudo)" lift
           say "to undo that: run install.sh with --undo-apparmor-userns"
           ;;
-        1:0) say "Ubuntu restricts unprivileged user namespaces, so Codex won't start in Jail here. To lift that for the whole machine, permanently, run this again with --lift-apparmor-userns" ;;
+        1:0) USERNS_BLOCKED=1; say "Ubuntu restricts unprivileged user namespaces, so no Jail container starts here, Claude Code's included, because each one checks Codex's sandbox. To lift that for the whole machine, permanently, run this again with --lift-apparmor-userns" ;;
         0:1)
           if [ -e "$SYSCTL_D/60-jail-userns.conf.pending" ]; then
             change_apparmor "Finish the interrupted AppArmor change (with sudo)" lift
@@ -559,7 +559,11 @@ main() {
     say "jail doctor found something to fix (above); once it's fixed, run: jail doctor"
     exit 1
   fi
-  say "done. Open a new terminal, then in a project folder: jail claude -i   (or jail codex -i)"
+  if [ "$USERNS_BLOCKED" = 1 ]; then
+    say "done, but no Jail container starts until Ubuntu's AppArmor restriction is lifted: run this again with --lift-apparmor-userns"
+  else
+    say "done. Open a new terminal, then in a project folder: jail claude -i   (or jail codex -i)"
+  fi
 }
 
 main "$@"

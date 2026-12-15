@@ -1,64 +1,21 @@
 # Network rules
 
-Shared Jail containers run on an internal Podman network with no direct route to the internet, the host, or local LAN services. Proxy-aware tools send outbound HTTPS requests to `agent-proxy:3128` via `HTTP_PROXY` and `HTTPS_PROXY`, where a per-project egress relay container enforces an explicit allowlist, or any public HTTPS host in [open mode](#open-mode). Clients that ignore proxy settings have no route off the internal network.
+Shared Jail containers run on an internal Podman network with no direct route to the internet, the host, or LAN services. Proxy-aware tools send outbound HTTPS through `agent-proxy:3128` (`HTTP_PROXY`/`HTTPS_PROXY`) to a per-project egress relay; tools that ignore proxy settings have no route out.
 
-## Table of contents
+| Task | Command |
+| --- | --- |
+| See what the relay refused | `jail net blocked` |
+| Pick from refused hosts to allow | `jail net allow --blocked --for 2h` |
+| Allow or deny one destination | `jail net allow api.example.com --for 2h` / `jail net deny registry.npmjs.org` |
+| Switch running shared container to open mode and back | `jail net mode open` / `jail net mode relay` |
+| Run one command in open mode or offline | `jail exec --network open -- ...` / `jail exec --network none -- ...` |
+| Inspect allowed rules or open-mode connection log | `jail net show` / `jail net log` |
 
-- [How the egress relay works](#how-the-egress-relay-works)
-- [Presets and default allowlist](#presets-and-default-allowlist)
-- [Managing project rules](#managing-project-rules)
-- [Network modes](#network-modes)
-- [Open mode](#open-mode)
-- [No network](#no-network)
-- [Strict profiles](#strict-profiles)
-- [Search broker (experimental)](#search-broker-experimental)
-- [IPv6 translation and relay updates](#ipv6-translation-and-relay-updates)
-
-## How the egress relay works
-
-When a tool inside the container opens an HTTPS connection, it sends an HTTP `CONNECT` request to the relay on the internal network. The relay performs four checks before forwarding traffic:
-
-1. Verifies that the requested `(hostname, port)` pair is allowed by the project's compiled policy. A deny is checked before anything that could allow the pair.
-2. Resolves the hostname and rejects loopback, link-local, multicast, unspecified, private, reserved, site-local IPv6, and special-use ranges such as 6to4 anycast, 6bone, and documentation prefixes (compiled policy always forbids private addresses; there is no operator switch to allow them).
-3. Connects directly to the validated IP address (avoiding a second DNS lookup).
-4. Reads the unencrypted TLS ClientHello and verifies that the SNI matches the approved `CONNECT` hostname. Encrypted Client Hello (ECH) is rejected because it hides the server name.
-
-The relay does not perform TLS interception. It cannot inspect URL paths, headers, or request bodies, and it cannot stop an agent from uploading data to an allowlisted host. A remote server that hosts multiple domains behind one TLS certificate can also route requests over the same encrypted tunnel without the relay seeing the inner HTTP host header. See [Security model](Security.md).
-
-## Presets and default allowlist
-
-The default allowlist comes from the reviewed presets in [containers/presets.json](https://github.com/sn8kesec/jail/blob/main/containers/presets.json). Out of the box, it permits the endpoints needed for Claude Code, Codex, GitHub (`github.com`, `api.github.com`), PyPI, npm, and OpenAI docs.
-
-Three more presets are opt-in. `research` has language and vendor documentation, standards, package pages, Stack Exchange and Wikipedia. `registries` has crates.io, the Go module proxy, RubyGems, Maven Central, and image pulls from Docker Hub and GHCR. For Docker Hub it has the two pull hosts and the token host of Docker's [allow-list](https://docs.docker.com/desktop/setup/allow-list/) (read 2026-11-30); a layer that Docker redirects anywhere else fails. The Go module proxy can also redirect a module file to a storage host that is not listed, and that download fails; no real module download has been tried. The `research` [template](Profiles.md#starting-from-a-template) adds both to the default set.
-
-These presets reduce which hosts a container can reach to a reviewed list. They do not prevent downloads of attacker-written content or uploads of data, since GitHub, package registries and user-content sites are on the list. `jail net show` marks a destination with `user content` when anyone can publish there.
-
-A few preset rows are suffixes, shown as `*.readthedocs.io`. A suffix allows the name itself and every subdomain of it, on whole labels: `*.example.com` covers `a.example.com` and does not cover `badexample.com`. Only reviewed presets can have a suffix. Jail refuses a top-level domain and the common country second-level names such as `co.uk` in one. It does not know every public suffix, so each shipped suffix is checked against the [public suffix list](https://publicsuffix.org/) in review. `stackexchange.com` and `wikipedia.org` are not on that list; `readthedocs.io` is in its private section, since each of its subdomains belongs to another project. `config.toml` and `jail net allow HOST` take exact hosts.
-
-Add the `github-extended` preset when a project needs GitHub release assets, raw files, or uploads. To restrict a profile to a smaller preset list, set `network` in [Configuration](Configuration.md). A profile can also list exact destinations in `allow_hosts`.
-
-### Hosts for Grok Build
-
-No preset includes Grok Build's hosts. Add only the ones your sign-in needs, in a profile's `allow_hosts` or with `jail net allow`. This list follows [xAI's network requirements](https://docs.x.ai/build/enterprise) and has not been checked with a live session.
-
-| Purpose | Host | Needed |
-| --- | --- | --- |
-| Sign-in and token refresh | `auth.x.ai` | For account sign-in |
-| Inference with an account | `cli-chat-proxy.grok.com` | For account sign-in |
-| Inference with `XAI_API_KEY` | `api.x.ai` | For an API key |
-| Session sync and share links | `code.grok.com` | No; sessions stay local without it |
-| Profile pictures | `assets.grok.com` | No |
-| Installer and `grok update` | `x.ai`, `storage.googleapis.com` | No; the image pins the version |
-
-### Hosts for other harnesses
-
-Vendors list hosts for [OpenCode's providers](https://opencode.ai/docs/network/), [Antigravity](https://antigravity.google/docs/ssh), [Cursor](https://cursor.com/docs/enterprise/network-configuration) and [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference). Several lists use wildcards, which Jail refuses. Start the harness, and run `jail net blocked` from a second terminal in the same folder while the harness runs, since a temporary container's log goes away with it. Open the harness first and sign in from there if a sign-in command exits too soon. Allow each exact host that sign-in or inference needs. Leave hosts for updates, telemetry, remote sessions and sharing blocked. Programs that ignore the proxy variables cannot connect. Cursor documents that its CLI also needs `NODE_USE_ENV_PROXY=1`, which Jail sets for `jail cursor`.
-
-Toad needs no hosts of its own beyond those of the agent it runs.
+Live grants (`jail net allow`) and denies (`jail net deny`) apply to the project's running shared and temporary relays without editing `config.toml`. In `~/.config/jail/config.toml`, setting `network = [...]` on a profile replaces the `"default"` preset (`api.anthropic.com`, `api.openai.com`, GitHub, PyPI, npm), so include `"default"` if you want to keep those defaults (`network = ["default", "github-extended"]`). To add extra hosts without replacing defaults, set `allow_hosts` in `config.toml` or use `jail net allow`.
 
 ## Managing project rules
 
-Run network commands on the host, either from inside the project directory or by passing `--project PATH`. Rules are stored on the host outside every container mount.
+Run network commands on the host from inside the project directory or with `--project PATH`. Rules are stored on the host outside every container mount.
 
 ```sh
 # Allow a host temporarily or permanently (default port is 443)
@@ -140,7 +97,7 @@ Codex's inner workspace sandbox also enforces its own network restriction, bound
 
 ## Open mode
 
-Set `network_mode = "open"` in a profile, or create one with `jail profile new NAME --template open`. The relay then accepts any public DNS name on port 443 that is not denied. The address, TLS and SNI checks above still apply, and the relay applies the name rules of `jail net allow` itself: it refuses IP literals, single-label names and names with a trailing dot. A port other than 443 needs its own `allow_hosts` entry or grant.
+Set `network_mode = "open"` in a profile, or create one with `jail profile new NAME --template open`. The relay then accepts any public DNS name on port 443 that is not denied. The address, TLS and SNI checks below still apply, and the relay applies the name rules of `jail net allow` itself: it refuses IP literals, single-label names and names with a trailing dot. A port other than 443 needs its own `allow_hosts` entry or grant.
 
 The relay refuses loopback, link-local, private, unique-local, reserved and other non-global addresses, whatever name resolves to them. A host or LAN device that has a globally routable address is outside that filter, so the container can reach its port 443 by name.
 
@@ -201,6 +158,48 @@ A profile's home and settings are shared by its projects, so a container of the 
 `jail net mode` refuses to switch a strict profile's container, or a relay that became strict since it started.
 
 Turning `network_strict` on or off replaces the shared container on its next start, under the usual rules for running sessions. Before that, the next start, connection or `jail net` change narrows a running relay of that profile to the profile's list, an open relay included, and closes its other tunnels. Two cases do not narrow: a project that you move from another profile keeps that profile's network, which the refusal says; end its sessions or use `--restart`. A project bound to the GitHub App broker is refused before anything is narrowed. Narrowing the relay leaves the running container's CLI settings in place. A relay that became strict stays strict until its container is replaced, also when the profile no longer is. If the profile is gone or lists no presets any more, the relay keeps the presets it has. On a new start, strict profiles mount files that deny CLI web tools. Claude Code uses an organization's server-managed policy by default when one is supplied, so its web tools can still be available. See [Strict profiles](Security.md#strict-profiles) for the scope of the denials.
+
+## Presets and default allowlist
+
+The default allowlist comes from the reviewed presets in [containers/presets.json](https://github.com/sn8kesec/jail/blob/main/containers/presets.json). Out of the box, it permits the endpoints needed for Claude Code, Codex, GitHub (`github.com`, `api.github.com`), PyPI, npm, and OpenAI docs.
+
+Three more presets are opt-in. `research` has language and vendor documentation, standards, package pages, Stack Exchange and Wikipedia. `registries` has crates.io, the Go module proxy, RubyGems, Maven Central, and image pulls from Docker Hub and GHCR. For Docker Hub it has the two pull hosts and the token host of Docker's [allow-list](https://docs.docker.com/desktop/setup/allow-list/) (read 2026-11-30); a layer that Docker redirects anywhere else fails. The Go module proxy can also redirect a module file to a storage host that is not listed, and that download fails; no real module download has been tried. The `research` [template](Profiles.md#starting-from-a-template) adds both to the default set.
+
+These presets reduce which hosts a container can reach to a reviewed list. They do not prevent downloads of attacker-written content or uploads of data, since GitHub, package registries and user-content sites are on the list. `jail net show` marks a destination with `user content` when anyone can publish there.
+
+A few preset rows are suffixes, shown as `*.readthedocs.io`. A suffix allows the name itself and every subdomain of it, on whole labels: `*.example.com` covers `a.example.com` and does not cover `badexample.com`. Only reviewed presets can have a suffix. Jail refuses a top-level domain and the common country second-level names such as `co.uk` in one. It does not know every public suffix, so each shipped suffix is checked against the [public suffix list](https://publicsuffix.org/) in review. `stackexchange.com` and `wikipedia.org` are not on that list; `readthedocs.io` is in its private section, since each of its subdomains belongs to another project. `config.toml` and `jail net allow HOST` take exact hosts.
+
+Add the `github-extended` preset when a project needs GitHub release assets, raw files, or uploads. To restrict a profile to a smaller preset list, set `network` in [Configuration](Configuration.md). A profile can also list exact destinations in `allow_hosts`.
+
+### Hosts for Grok Build
+
+No preset includes Grok Build's hosts. Add only the ones your sign-in needs, in a profile's `allow_hosts` or with `jail net allow`. This list follows [xAI's network requirements](https://docs.x.ai/build/enterprise) and has not been checked with a live session.
+
+| Purpose | Host | Needed |
+| --- | --- | --- |
+| Sign-in and token refresh | `auth.x.ai` | For account sign-in |
+| Inference with an account | `cli-chat-proxy.grok.com` | For account sign-in |
+| Inference with `XAI_API_KEY` | `api.x.ai` | For an API key |
+| Session sync and share links | `code.grok.com` | No; sessions stay local without it |
+| Profile pictures | `assets.grok.com` | No |
+| Installer and `grok update` | `x.ai`, `storage.googleapis.com` | No; the image pins the version |
+
+### Hosts for other harnesses
+
+Vendors list hosts for [OpenCode's providers](https://opencode.ai/docs/network/), [Antigravity](https://antigravity.google/docs/ssh), [Cursor](https://cursor.com/docs/enterprise/network-configuration) and [GitHub Copilot](https://docs.github.com/en/copilot/reference/copilot-allowlist-reference). Several lists use wildcards, which Jail refuses. Start the harness, and run `jail net blocked` from a second terminal in the same folder while the harness runs, since a temporary container's log goes away with it. Open the harness first and sign in from there if a sign-in command exits too soon. Allow each exact host that sign-in or inference needs. Leave hosts for updates, telemetry, remote sessions and sharing blocked. Programs that ignore the proxy variables cannot connect. Cursor documents that its CLI also needs `NODE_USE_ENV_PROXY=1`, which Jail sets for `jail cursor`.
+
+Toad needs no hosts of its own beyond those of the agent it runs.
+
+## How the egress relay works
+
+When a tool inside the container opens an HTTPS connection, it sends an HTTP `CONNECT` request to the relay on the internal network. The relay performs four checks before forwarding traffic:
+
+1. Verifies that the requested `(hostname, port)` pair is allowed by the project's compiled policy. A deny is checked before anything that could allow the pair.
+2. Resolves the hostname and rejects loopback, link-local, multicast, unspecified, private, reserved, site-local IPv6, and special-use ranges such as 6to4 anycast, 6bone, and documentation prefixes (compiled policy always forbids private addresses; there is no operator switch to allow them).
+3. Connects directly to the validated IP address (avoiding a second DNS lookup).
+4. Reads the unencrypted TLS ClientHello and verifies that the SNI matches the approved `CONNECT` hostname. Encrypted Client Hello (ECH) is rejected because it hides the server name.
+
+The relay does not perform TLS interception. It cannot inspect URL paths, headers, or request bodies, and it cannot stop an agent from uploading data to an allowlisted host. A remote server that hosts multiple domains behind one TLS certificate can also route requests over the same encrypted tunnel without the relay seeing the inner HTTP host header. See [Security model](Security.md).
 
 ## Search broker (experimental)
 

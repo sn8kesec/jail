@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import uuid
 from pathlib import Path
@@ -1284,13 +1285,76 @@ class InstalledVersion(argparse.Action):
         parser.exit()
 
 
-def main():
-    p = argparse.ArgumentParser(
-        prog='jail',
-        description=__doc__,
-        epilog='jail '
+class Parser(argparse.ArgumentParser):
+    hint = None  # one fixed line added to an unrecognized-arguments error; set for jail claude and jail codex
+
+    def parse_args(self, args=None, namespace=None):
+        namespace, extras = self.parse_known_args(args, namespace)
+        if extras:
+            message = 'unrecognized arguments: ' + ' '.join(extras)
+            # Only a word argparse reads as an option gets the hint; -, -1 or a quoted ' -x' are positionals.
+            if self.hint and any(
+                len(w) > 1 and w.startswith('-') and not self._negative_number_matcher.match(w) for w in extras
+            ):
+                message = f'{message}\n{self.hint}'
+            self.error(message)
+        return namespace
+
+
+# Static examples for jail --help, jail claude --help and jail codex --help.
+EXAMPLES = (
+    textwrap.fill(
+        'jail '
         + '|'.join(TOOLS)
         + ' [project] [-i] [--apps] [--remote] [-- arguments]: jail claude and jail codex start the project\'s container; -i opens the tool in it; --apps connects Claude Desktop and the ChatGPT app; --remote turns on Remote Control. The other verbs run in that container; --acp, as in jail grok --acp, runs a harness as an ACP agent for a client on this computer. jail claude --help lists every option.',
+        79,
+        break_on_hyphens=False,
+    )
+    + """
+
+examples:
+  jail claude               start the container for the project in this folder
+  jail claude -i            open Claude Code in it (starts it if needed);
+                            sign in there with /login
+  jail codex --login        sign Codex in (--login is for Codex only),
+                            then check with: jail doctor
+  jail codex -i             open Codex in it
+  jail claude -i -- --help  everything after -- goes to the tool itself
+"""
+)
+AGENT_EXAMPLES = {
+    'claude': """\
+examples:
+  jail claude               start the container for the project in this folder
+  jail claude -i            open Claude Code in it (starts it if needed);
+                            sign in there with /login
+  jail claude ~/src/app -i  the same for another project folder
+  jail claude -i -- --help  everything after -- goes to Claude Code itself
+Jail's options come before --. --login is for jail codex only.
+""",
+    'codex': """\
+examples:
+  jail codex                start the container for the project in this folder
+  jail codex --login        sign Codex in for the project's profile,
+                            then check with: jail doctor
+  jail codex -i             open Codex in it (starts it if needed)
+  jail codex ~/src/app -i   the same for another project folder
+  jail codex -i -- --help   everything after -- goes to Codex itself
+Jail's options come before --.
+""",
+}
+SEPARATOR_HINT = {
+    'claude': "Claude Code's own options go after --, for example: jail claude -i -- --help",
+    'codex': "Codex's own options go after --, for example: jail codex -i -- --help",
+}
+
+
+def main():
+    p = Parser(
+        prog='jail',
+        description=__doc__,
+        epilog=EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p.add_argument('--version', nargs=0, action=InstalledVersion, help='show the installed Jail version and exit')
     sub = p.add_subparsers(dest='action', required=True)
@@ -1368,7 +1432,8 @@ def main():
     build.add_argument('--image', help='name the image this instead of localhost/jail:TARGET')
     build.add_argument('--target', choices=VARIANTS, default='env', help='the official image to build (default: env)')
     build.add_argument('--connection')
-    run = sub.add_parser('run', prog='jail')  # internal: reached only through the tool verbs
+    # internal: reached only through the tool verbs
+    run = sub.add_parser('run', prog='jail', formatter_class=argparse.RawDescriptionHelpFormatter)
     run.add_argument('project', nargs='?', default='.')
     run.add_argument(
         '--network',
@@ -1377,7 +1442,9 @@ def main():
         "unrestricted: direct access (default: the profile's network_mode, else relay)",
     )
     run.add_argument(
-        '--profile', help='this run only; otherwise the project\'s profile from ~/.config/jail/config.toml'
+        '--profile',
+        help='use this profile; a project with no profile or default in ~/.config/jail/config.toml keeps it for '
+        'later starts (jail profile use saves the choice)',
     )
     run.add_argument('--image', help='run a --temp container on this image instead of the installed one')
     run.add_argument('--input', action='append', default=[])
@@ -1409,7 +1476,9 @@ def main():
         action='store_true',
         help='run the harness as an ACP agent on stdin and stdout, without access to host files or terminals',
     )
-    run.add_argument('--login', action='store_true', help='jail codex --login: sign Codex in for this profile')
+    run.add_argument(
+        '--login', action='store_true', help='Codex only (jail codex --login): sign Codex in for this profile'
+    )
     run.add_argument(
         '--restart', action='store_true', help='replace the shared container now even if something still runs in it'
     )
@@ -1566,7 +1635,9 @@ def main():
     if words and words[0] in TOOLS:
         # Early Python 3.12 argparse skips an optional project after a tool positional and a flag.
         run.prog = f'jail {words[0]}'
+        run.epilog = AGENT_EXAMPLES.get(words[0])
         run.set_defaults(tool=words[0])
+        p.hint = SEPARATOR_HINT.get(words[0])  # shell and exec errors stay as they are
         words = ['run', *words[1:]]
     split = words.index('--') if '--' in words else len(words)
     args = p.parse_args(words[:split])

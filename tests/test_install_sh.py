@@ -329,7 +329,7 @@ def test_the_apparmor_change_needs_its_own_flag(box, flags):
     if lifted:
         assert '--undo-apparmor-userns' in result.stderr
     elif '--lift-apparmor-userns' not in flags:
-        assert "Codex won't start in Jail here" in result.stderr and 'run this again with --lift-apparmor-userns' in result.stderr
+        assert 'no Jail container starts here' in result.stderr and 'run this again with --lift-apparmor-userns' in result.stderr
 
 
 def uv_archive(tmp_path, marker):

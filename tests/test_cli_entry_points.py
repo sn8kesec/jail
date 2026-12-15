@@ -140,6 +140,71 @@ def test_an_unknown_command_says_so_without_listing_run(dispatch, word, capsys):
     assert f"unknown command '{word}'" in err and "'run'," not in err
 
 
+
+# ---- Help examples and the separator hint -------------------------------------------------------------
+
+@pytest.mark.parametrize('words, examples', [
+    ((), ['jail claude -i ', 'jail codex --login', 'jail claude -i -- --help', '--login is for Codex only']),
+    (('claude',), ['jail claude -i ', 'jail claude -i -- --help', '--login is for jail codex only']),
+    (('codex',), ['jail codex -i ', 'jail codex --login', 'jail codex -i -- --help']),
+])
+def test_help_shows_start_open_and_separator_examples(dispatch, capsys, words, examples):
+    with pytest.raises(SystemExit) as exit:
+        dispatch(*words, '--help')
+    out = capsys.readouterr().out
+    assert exit.value.code == 0
+    assert 'examples:' in out and all(e in out for e in examples), out
+    assert 'this run only' not in out
+
+
+def test_tool_help_does_not_show_another_tools_examples(dispatch, capsys):
+    with pytest.raises(SystemExit):
+        dispatch('shell', '--help')
+    assert 'examples:' not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('tool', ['claude', 'codex'])
+def test_bare_dispatch_and_arguments_after_the_separator_are_unchanged(dispatch, tool):
+    code, calls = dispatch(tool, 'P')
+    [(a, k)] = [(a, k) for name, a, k in calls if name == 'jail_env.run']
+    assert code == 0 and a[0] == tool and k['arguments'] == [] and not k['interactive']
+    trailing = ['--help', '--model', 'x', '-i', 'photo.png', '--', 'literal']
+    code, calls = dispatch(tool, 'P', '-i', '--', *trailing)
+    [(a, k)] = [(a, k) for name, a, k in calls if name == 'jail_env.run'][1:]
+    assert code == 0 and k['interactive'] and k['arguments'] == trailing
+
+
+@pytest.mark.parametrize('tool', ['claude', 'codex'])
+def test_unknown_option_for_a_bundled_agent_adds_one_hint(dispatch, capsys, tool):
+    with pytest.raises(SystemExit) as exit:
+        dispatch(tool, 'P', '--model', 'secret-value')
+    err = capsys.readouterr().err
+    assert exit.value.code == 2
+    assert 'unrecognized arguments: --model' in err
+    assert err.count('go after --') == 1 and f'jail {tool} -i -- --help' in err
+    hint = next(line for line in err.splitlines() if 'go after --' in line)
+    assert '--model' not in hint and 'secret-value' not in hint
+
+
+@pytest.mark.parametrize('tool', ['claude', 'codex'])
+@pytest.mark.parametrize('extra', ['extra', '-', '-1', 'a prompt -flag'])
+def test_an_extra_positional_for_a_bundled_agent_has_no_hint(dispatch, capsys, tool, extra):
+    with pytest.raises(SystemExit) as exit:
+        dispatch(tool, 'P', extra)
+    err = capsys.readouterr().err
+    assert exit.value.code == 2 and f'unrecognized arguments: {extra}' in err
+    assert 'go after --' not in err
+
+
+@pytest.mark.parametrize('tool', ['shell', 'exec'])
+def test_unknown_option_for_shell_and_exec_has_no_hint(dispatch, capsys, tool):
+    with pytest.raises(SystemExit) as exit:
+        dispatch(tool, 'P', '--model')
+    err = capsys.readouterr().err
+    assert exit.value.code == 2 and 'unrecognized arguments: --model' in err
+    assert 'go after --' not in err and err.rstrip().endswith('unrecognized arguments: --model')
+
+
 # ---- Desktop entries already written on users' machines ----------------------------------------------
 
 # The ProxyCommand format jail_env.proxy_command() writes today, as it sits in users' <state>/<tag>/ssh_config
