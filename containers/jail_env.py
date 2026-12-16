@@ -2696,7 +2696,7 @@ def login(
     refuse_offline(profile, 'sign in with another profile', inspect(names(project)[1]))
     print(
         'Open the printed URL in your browser on '
-        f'{"Windows" if wsl.release() else "this Mac"}. The sign-in returns through the SSH tunnel.',
+        f'{"Windows" if wsl.release() else "this computer"}. The sign-in returns through the SSH tunnel.',
         file=sys.stderr,
     )
     return sign_in(project, state)
@@ -3088,7 +3088,7 @@ def run(
         and not signed_in(project, state)
         and sys.stdin.isatty()
     ):
-        location = 'Windows' if wsl.release() else 'this Mac'
+        location = 'Windows' if wsl.release() else 'this computer'
         say(f'Codex needs a one-time sign-in. Open the URL below in your browser on {location}.')
         sign_in(project, state)
     if terminal:

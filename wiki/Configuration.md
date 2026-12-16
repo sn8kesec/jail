@@ -1,10 +1,10 @@
 # Configuration
 
-Jail works with defaults out of the box. Create `~/.config/jail/config.toml` on the host when you want to set a default profile, assign projects to profiles, customize network presets, configure provider files, or tune container resource limits.
+Jail works with defaults out of the box. Create `~/.config/jail/config.toml` on the host to set a default profile, assign projects to profiles, customize network presets, configure provider files, or set resource limits. Shipped templates in `profiles/templates.json` are copied into `[profiles.<name>]` once when you create a profile and are never re-read, so edit `~/.config/jail/config.toml` directly to change an existing profile.
 
 ## Example config.toml
 
-Start the file with `version = 1`. Every profile named under `[defaults]` or under a project must be defined in `[profiles.<name>]`, except for the built-in `default` profile. Jail rejects unknown keys, invalid values, and a symlinked `config.toml`.
+Start the file with `version = 1`. Every profile named under `[defaults]` or under `[projects."<path>"]` must be defined in `[profiles.<name>]`, except the built-in `default` profile. Jail rejects unknown keys, invalid values, and a symlinked `config.toml`.
 
 ```toml
 version = 1
@@ -29,17 +29,24 @@ profile = "work"
 allow_hosts = ["api.example.com"]
 ```
 
-In this configuration, any project without its own `[projects.<path>]` block uses `personal` unless you pass `--profile` on the command line, including projects you opened earlier. The `~/work/api` project uses `work`. The profile allows `api.provider.example`, and the project adds `api.example.com` to its shared container.
+Profile selection precedence when running a command:
+
+1. `--profile NAME` on the command line (when neither `[projects."<path>"]` nor `[defaults]` sets a profile, a shared container remembers that profile for future starts without `--profile`).
+2. `[projects."<path>"]` `profile` in `config.toml` (`~/work/api` uses `work`).
+3. `[defaults] profile` in `config.toml` (any project without a `[projects."<path>"]` entry uses `personal`).
+4. The profile the shared container last started with, or `default` for a temporary run.
+
+In the example above, `work` allows `api.provider.example` for every project on that profile, and `~/work/api` adds `api.example.com` to its own shared container.
 
 ## Profile settings
 
-Each `[profiles.<name>]` table accepts the following keys:
+Each `[profiles.<name>]` table accepts these keys:
 
 | Setting | Description |
 | --- | --- |
 | `privacy` | `"standard"` or `"strict"` for Claude Code. When unset, the profile's `JAIL_STRICT_PRIVACY` marker applies. Explicit `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` values in Claude settings are preserved. |
 | `codex.chatgpt_workspace` | Pins Codex sign-ins to a specific ChatGPT workspace UUID for this profile. Conflicting `--chatgpt-workspace` flags are rejected. |
-| `network` | List of [relay presets](Network.md#presets-and-default-allowlist) applied to shared and temporary containers using this profile, such as `["default", "research", "registries"]`. An empty list needs `allow_hosts`. |
+| `network` | List of [relay presets](Network.md#presets-and-default-allowlist) applied to shared and temporary containers using this profile, such as `["default", "research", "registries"]`. Setting this list replaces `"default"`, so include `"default"` if you want the default hosts; an empty list needs `allow_hosts`. |
 | `network_mode` | `"relay"` (default), `"open"` or `"none"`: how containers using this profile reach the network. `--network` overrides it for a temporary run. With `"none"` a shared container has [no relay and no route out](Network.md#no-network). See [Network modes](Network.md#network-modes). |
 | `network_strict` | `true` limits containers to this profile's presets and `allow_hosts`. Jail mounts settings that deny CLI web tools. Claude Code uses organization policy by default when supplied, so its web tools can still be available. See [Strict profiles](Security.md#strict-profiles). |
 | `allow_hosts` | Exact public hostnames (with optional `:port`) added to shared and temporary containers using this profile. Project-level denies still apply. |
@@ -50,9 +57,9 @@ Each `[profiles.<name>]` table accepts the following keys:
 | `ca_file` | Path to a PEM certificate authority file that Jail adds to the container's system trust bundle. |
 | `managed_settings` | Path to a JSON object of Claude Code settings that Jail mounts read-only as Claude Code's managed policy. |
 
-Jail reads profile network settings when it starts or reuses a container. A changed `network_mode` replaces a shared container. A changed `network_strict` does too. An older Jail version does not know these two keys, so `jail rollback` to one refuses until you remove them. The `jail net allow` and `jail net deny` commands also refresh every running relay for the selected project. Use `jail net deny` to revoke a destination immediately, including in a running temporary container.
+Jail reads profile network settings when it starts or reuses a container. Changing `network_mode` or `network_strict` replaces a shared container on its next start. An older Jail version does not know these two keys, so `jail rollback` to one refuses until you remove them. `jail net allow` and `jail net deny` refresh every running relay for the selected project immediately, including running temporary containers.
 
-`jail profile new NAME --template TEMPLATE` copies the settings a shipped template defines (any of `privacy`, `network`, `network_mode` and `network_strict`; `standard` and `research` set only `network`, `open` and `offline` only `network_mode`, `sealed` `network` and `network_strict`). See [Starting from a template](Profiles.md#starting-from-a-template).
+`jail profile new NAME --template TEMPLATE` copies the settings a shipped template defines (`standard` and `research` set only `network`; `open` and `offline` only `network_mode`; `sealed` sets `network` and `network_strict`). See [Starting from a template](Profiles.md#starting-from-a-template).
 
 ### Provider files and custom CAs
 

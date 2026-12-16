@@ -1,10 +1,18 @@
 # Desktop apps
 
-Jail lets you connect Claude Desktop, the ChatGPT app, and T3 Code Desktop to the same shared container you use from the terminal. The desktop UI stays on your workstation while commands and file edits run inside the project's container.
+Connecting Claude Desktop, the ChatGPT app, or T3 Code Desktop is an explicit opt-in per project. Registering a project writes persistent SSH entries on your computer (`~/.ssh/config` `Include` and a `ProxyCommand` that starts the project's shared container on demand) and keeps them active across restarts until you remove them.
+
+| Task | Command |
+| --- | --- |
+| Register project for desktop apps | `jail claude --apps` or `jail codex --apps` |
+| Check alias, engine, and connection status | `jail status` |
+| Choose a custom SSH alias | `jail apps on --alias jail-backend` |
+| Disconnect apps and stop container (keeps alias reserved) | `jail apps off` or `jail stop --apps` |
+| Disconnect apps and release the reserved SSH alias | `jail apps off --forget` |
 
 ## Registering a project
 
-From the project folder, enable desktop app integration with either `jail claude --apps` or `jail codex --apps`:
+From the project folder, enable desktop app integration deliberately with `jail claude --apps` or `jail codex --apps`:
 
 ```sh
 cd /path/to/project
@@ -37,6 +45,18 @@ The desktop apps and T3 Code are not qualified for a profile with `network_stric
 
 If a desktop app enforces an organization SSH allowlist or workspace policy, check with your administrator before connecting.
 
+## Starting on demand and disconnecting
+
+Once registered, you do not need to start the container manually before opening a desktop app. The saved SSH `ProxyCommand` runs the installed Jail controller, which starts the macOS Podman machine (if stopped) and the project's shared container before relaying SSH traffic.
+
+To remove the desktop registration and stop the container, run:
+
+```sh
+jail apps off
+```
+
+This removes the Claude Desktop entry and both SSH names and stops the project container while keeping profile sign-ins on disk. Your SSH alias stays reserved unless you pass `--forget`. To remove every Jail SSH trace from `~/.ssh/config`, run `jail apps off --forget` for each project and delete the `Include` line added by Jail (Jail saves a backup at `~/.ssh/config.before-agent-<time>` when it adds the `Include` line). See [Projects, profiles, and sign-ins](Profiles.md).
+
 ## SSH aliases
 
 The alias is `jail-` followed by the folder name in lowercase ASCII, at most 32 characters of it. If that name is taken, Jail adds the first six characters of the project's ID. A folder name with no ASCII letters or digits becomes `jail-<short id>`. The project keeps its alias across restarts, and while the apps are off. Claude Desktop shows the short ID after the folder name when two connected projects share one.
@@ -62,19 +82,20 @@ An alias is only a name. Containers, profiles, and SSH host keys stay tied to th
 
 A move keeps the alias only when Jail can verify it: the old folder is gone, the new folder is the one Jail recorded, and Podman confirms the old containers are stopped. Jail asks the connection saved in the old entry and the one selected now. If the old entry names no connection, Jail asks Podman's default one, so run `jail stop` before you change that default. A move that fails partway can be run again. A copy, or a move to another disk, is refused, and the message gives the two commands that release the alias and choose it again. After a move, the alias checks the new folder's own host key, and the app entries for the old folder are removed.
 
-Jail keeps its aliases in `~/.local/share/jail/env-projects/app-aliases`, which no container mounts. It copies `~/.ssh/config` to `~/.ssh/config.before-agent-<time>` before it adds its `Include` line. To remove every trace, run `jail apps off --forget` for each project and delete the `Include` line.
+Jail keeps its aliases in `~/.local/share/jail/env-projects/app-aliases`, which no container mounts.
 
-## Starting on demand and disconnecting
+## SSH boundary
 
-Once registered, you do not need to start the container manually before opening a desktop app. The saved SSH `ProxyCommand` invokes the installed Jail controller, which starts the macOS Podman machine (if stopped) and the project's container before relaying SSH traffic.
+| Control | Behavior |
+| --- | --- |
+| Exposure | SSH bridge sidecar binds strictly to host loopback (`127.0.0.1`) on an ephemeral port. |
+| Authentication | Per-project ED25519 client key and host-generated server host key with pinned `UserKnownHostsFile`. |
+| Forwarding | Agent forwarding, X11 forwarding, Unix socket forwarding, and remote forwarding are disabled. |
+| Local forwards | Restricted to container loopback port `1455` (Codex sign-in callback) and port `3773` (T3 Code server). |
+| Environment | Interactive SSH sessions with a terminal start in the project directory; SFTP, `scp`, and non-interactive commands start in `/home/agent` (`HOME` stays `/home/agent`). All sessions run the same entry wrapper as terminal sessions, receiving profile `provider_env` and `ca_file`. |
+| State isolation | T3 Code server state (`~/.t3`) is isolated per profile and project. The client private key, `known_hosts`, `client_config`, and `ssh_config` stay in host-only state outside container mounts; the container mounts only the server host key and authorized client public key read-only at `/run/jail-sshd`, and its session policy read-only at `/run/codex-policy`. |
 
-To remove the desktop registration and stop the container, run:
-
-```sh
-jail apps off
-```
-
-This removes the Claude Desktop entry and both SSH names and stops the project container. Your profile sign-ins and settings stay on disk. See [Projects, profiles, and sign-ins](Profiles.md).
+See [Security model](Security.md) for the broader isolation model.
 
 ## Other harnesses
 
@@ -202,18 +223,5 @@ This route needs a test of where server-supplied code runs before it can qualify
 | [VS Code Remote SSH](https://code.visualstudio.com/docs/remote/troubleshooting) | Forwards a port it chooses, or a Unix socket; Jail refuses both. Its [extension page](https://marketplace.visualstudio.com/items?itemName=ms-vscode-remote.remote-ssh) says a compromised remote can run code on your computer. | No setting in Jail settles the second point. Reconsider only if VS Code documents a mode in which the remote cannot run local code; then log the `ssh` arguments with `remote.SSH.path` and confirm one fixed port is enough. |
 
 Connecting one of these apps to a Jail alias by hand has the same limits.
-
-## SSH boundary
-
-| Control | Behavior |
-| --- | --- |
-| Exposure | SSH bridge sidecar binds strictly to host loopback (`127.0.0.1`) on an ephemeral port. |
-| Authentication | Per-project ED25519 client key and host-generated server host key with pinned `UserKnownHostsFile`. |
-| Forwarding | Agent forwarding, X11 forwarding, Unix socket forwarding, and remote forwarding are disabled. |
-| Local forwards | Restricted to container loopback port `1455` (Codex sign-in callback) and port `3773` (T3 Code server). |
-| Environment | Interactive SSH sessions with a terminal start in the project directory; SFTP, `scp`, and non-interactive commands start in `/home/agent` (`HOME` stays `/home/agent`). All sessions run the same entry wrapper as terminal sessions, receiving profile `provider_env` and `ca_file`. |
-| State isolation | T3 Code server state (`~/.t3`) is isolated per profile and project. The client private key, `known_hosts`, `client_config`, and `ssh_config` stay in host-only state outside container mounts; the container mounts only the server host key and authorized client public key read-only at `/run/jail-sshd`, and its session policy read-only at `/run/codex-policy`. |
-
-See [Security model](Security.md) for the broader isolation model.
 
 [Back to Wiki Home](Home.md)

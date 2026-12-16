@@ -1,33 +1,31 @@
 # Jail documentation
 
-Jail isolates AI coding agents (Claude Code and Codex) in rootless Podman containers with per-project mounts, separate profile homes, and an allowlisted HTTPS egress relay.
+Jail runs AI coding agents (Claude Code and Codex) in rootless Podman containers. Each project opens in its own container with a writable mount for that project folder, a persistent profile home for sign-ins and settings, and an allowlisted HTTPS egress relay. Those are the defaults: projects bound to the GitHub App broker get a home of their own, `--temp` runs use a separate home volume that stays between runs unless you pass `--fresh-home`, and open network mode allows any public HTTPS host.
 
-## Architecture at a glance
+## Start here
 
-When you open a project in Jail, the host controller starts a small set of cooperating containers for that project:
+Choose the guide for what you need to do:
 
-1. The agent container mounts your selected project directory, its profile home (`/home/agent`), per-project T3 Code state (mounted at `/run/jail-t3` and linked from `/home/agent/.t3`), and tmpfs scratch space writable, plus its own read-only SSH server host key and `authorized_keys` (`/run/jail-sshd`) and session policy (`/run/codex-policy`). Its root filesystem is read-only, all Linux capabilities are dropped, and it has no direct route to the internet.
-2. The egress relay runs in a sidecar container with the project's compiled allowlist mounted read-only. Proxy-aware tools send outbound HTTPS requests to `agent-proxy:3128` via `HTTP_PROXY`/`HTTPS_PROXY`, where the relay verifies the destination host, port, resolved IP, and TLS server name. Clients that ignore proxy settings have no route off the internal network.
-3. Optional sidecars add a loopback-only SSH bridge for desktop apps (`jail claude --apps`) or a scoped GitHub App token broker (`jail github bind`).
+- First install, AppArmor setup, `jail doctor`, or upgrades: [Setup and updates](Setup.md)
+- Open Claude Code or Codex, sign in, pass options, or manage profiles: [Projects, profiles, and sign-ins](Profiles.md)
+- Fix a blocked download or change network mode: [Network rules](Network.md)
 
-Host commands run from a read-only installed copy created by `jail setup`, separate from your source checkout and outside every container mount.
+## All pages
 
-## Guide index
-
-Start with setup and profiles if this is your first time running Jail.
-
-| Page | Topics covered |
+| Page | Covers |
 | --- | --- |
-| [Setup and updates](Setup.md) | Prerequisites, `install.sh`, platform notes (macOS, Ubuntu, Debian, Fedora), `jail doctor`, updates, and rollbacks |
-| [Projects, profiles, and sign-ins](Profiles.md) | Shared vs. temporary containers, profile isolation, signing in to Claude/Codex/GitHub, and Claude privacy settings |
-| [Configuration](Configuration.md) | `~/.config/jail/config.toml` syntax, profile defaults, `provider_env`, custom CAs, and memory/PID limits |
-| [Network rules](Network.md) | How the egress relay works, default presets, live `allow`/`deny` commands, and `--temp` network modes |
-| [Desktop apps](Desktop-apps.md) | Connecting Claude Desktop, the ChatGPT app, and T3 Code Desktop over the loopback SSH bridge; Grok Build, Toad, OpenCode, Antigravity, Cursor and Copilot CLIs; ACP clients |
-| [GitHub](GitHub.md) | Ordinary `gh` login, the built-in Git workflow kit, and the optional GitHub App broker for repository-scoped tokens |
-| [Remote Control](Remote-Control.md) | Running Claude Code and Codex Remote Control sessions from a browser or mobile/desktop app |
-| [Security model](Security.md) | Filesystem, account, network, and sandbox boundaries, plus operational risks that remain in scope |
-| [Roadmap](Roadmap.md) | Planned work after the initial public release, in rough order |
+| [Setup and updates](Setup.md) | Prerequisites (`openssh-client`, Python 3.12+, Git, rootless Podman), `install.sh`, AppArmor opt-in and undo, template choice, `jail doctor`, platform limits, updates, rollbacks, and per-project recovery |
+| [Projects, profiles, and sign-ins](Profiles.md) | Opening both tools, passing agent options after `--`, sign-in (`jail codex --login` and `/login`), shared vs. temporary containers, `jail resume`, and Claude privacy settings |
+| [Configuration](Configuration.md) | `~/.config/jail/config.toml` syntax, profile precedence, `provider_env`, custom CAs, `managed_settings`, resource limits, Git worktrees, workload images, and plugins |
+| [Network rules](Network.md) | Diagnosing blocked hosts, live `allow`/`deny` rules, `network` presets vs. `allow_hosts`, `open` and `none` modes, strict profiles, and relay internals |
+| [Desktop apps](Desktop-apps.md) | Registering and removing Claude Desktop, the ChatGPT app, and T3 Code Desktop over SSH, SSH aliases, experimental harnesses, and ACP clients |
+| [GitHub](GitHub.md) | Ordinary `gh` login (`github-login`), the Git workflow kit, and the optional GitHub App token broker |
+| [Remote Control](Remote-Control.md) | Turning Remote Control on and off separately from desktop app registration |
+| [Security model](Security.md) | Writable project and home boundaries, strict profiles, gateway recipe, and operator responsibilities |
+| [Roadmap](Roadmap.md) | Shipped features, platform gaps, experimental work, and planned items |
 
-## Planning your profiles first
+## How profiles and containers fit together
 
-Projects assigned to the same profile share one home directory (`~/.local/share/jail/homes/<profile>`), including tool sign-ins, settings, and history. Before signing in, decide which repositories can share credentials and create separate profiles for separate accounts or clients. See [Projects, profiles, and sign-ins](Profiles.md) for the commands.
+When you run a command in a project folder, Jail by default starts a shared agent container and an egress relay sidecar for that project (offline mode runs no relay). Host commands run from a read-only installed copy created by `jail setup`, outside every container mount.
+
+By default, projects assigned to the same profile share one home directory (`~/.local/share/jail/homes/<profile>`), including sign-ins, tool settings, hooks, and history. Create separate profiles before signing in whenever repositories belong to different accounts or should not share credentials. See [Projects, profiles, and sign-ins](Profiles.md).

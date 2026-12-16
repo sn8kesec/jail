@@ -1,18 +1,15 @@
 # GitHub
 
-Jail supports two ways to give a container GitHub access: an ordinary `gh` login stored in the profile home, or an optional GitHub App token broker that mints short-lived, repository-scoped tokens for one project at a time.
+Jail gives a container GitHub access in two separate ways. Choose an ordinary `gh` login when projects on a profile can share your GitHub account, or bind a single project to the optional GitHub App broker for repository-scoped tokens.
 
-## Table of contents
-
-- [Ordinary GitHub sign-in](#ordinary-github-sign-in)
-- [Scoped access with the GitHub App broker](#scoped-access-with-the-github-app-broker)
-- [How broker isolation works](#how-broker-isolation-works)
-- [Seeding tool settings into a broker home](#seeding-tool-settings-into-a-broker-home)
-- [Changing bindings and retiring engines](#changing-bindings-and-retiring-engines)
+| Route | Credential scope | Home directory | Setup |
+| --- | --- | --- | --- |
+| Ordinary `gh` login | Your GitHub account across every project on the profile | Shared profile home (`~/.local/share/jail/homes/<profile>`) | `jail shell`, then `github-login` |
+| GitHub App broker (optional) | Short-lived installation tokens (at most 1 hour) scoped to one project's bound repositories | Dedicated per-project home isolated from the shared profile | `jail github configure` and `jail github bind` |
 
 ## Ordinary GitHub sign-in
 
-For everyday work where every project on a profile can share your GitHub CLI login, sign in inside the container:
+Sign in inside the container when every project on the profile can share your GitHub CLI credentials:
 
 ```sh
 jail shell
@@ -38,9 +35,9 @@ In a profile that has started before, write the same two markers in `jail shell`
 
 ## Scoped access with the GitHub App broker
 
-A profile with `network_strict` refuses to start a project bound to the broker, because the broker reaches GitHub outside the relay.
+A profile with `network_strict = true` refuses to start a project bound to the broker, because the broker reaches GitHub outside the relay.
 
-If you want a shared project container to open pull requests only on specific repositories with limited permissions, bind it to a GitHub App. A host-managed broker sidecar holds the App private key and requests short-lived installation tokens (valid for at most one hour) scoped strictly to that project's binding.
+When a shared project container should open pull requests only on specific repositories with limited permissions, bind it to a GitHub App. A host-managed broker sidecar holds the App private key and requests short-lived installation tokens scoped strictly to that project's binding.
 
 ### 1. Create a GitHub App
 
@@ -67,7 +64,7 @@ jail github status
 
 To manage multiple GitHub Apps, pass `--app NAME` to `jail github configure` and set `github_app = "NAME"` in the profile in [Configuration](Configuration.md).
 
-You may need an explicit `--assignee` username when using an App token, because `@me` does not resolve to your personal user for a GitHub App. Set your Git author identity inside the new broker home with `jail shell`, then `git config --global user.name` and `git config --global user.email`.
+You may need an explicit `--assignee` username when using an App token, because `@me` does not resolve to your personal user for a GitHub App. Set your Git author identity inside the new broker home with `jail shell`, then `git config --global user.name "Your Name"` and `git config --global user.email "you@example.com"`.
 
 ## How broker isolation works
 

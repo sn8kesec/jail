@@ -866,3 +866,26 @@ def test_preflight_probes_active_project_directory(tmp_path, monkeypatch):
     assert kw['cwd'] == str(project.resolve())
     probe_code = cmd[-1]
     assert '/workspace/' not in probe_code and "pathlib.Path('.agent-preflight-" in probe_code
+
+
+@pytest.mark.parametrize('windows,place',((True,'Windows'),(False,'this computer')))
+def test_both_codex_sign_ins_name_the_browser_host_and_keep_the_tunnel(tmp_path,monkeypatch,capsys,windows,place):
+    env=module('jail_env',monkeypatch)
+    calls=[]
+    monkeypatch.setattr(env.wsl,'release',lambda: windows)
+    monkeypatch.setattr(env,'ensure',lambda *a,**k: 'default')
+    monkeypatch.setattr(env,'inspect',lambda name: {'Id': 'agent-id'})
+    monkeypatch.setattr(env,'refuse_offline',lambda *a,**k: None)
+    monkeypatch.setattr(env,'next_profile',lambda *a,**k: 'default')
+    monkeypatch.setattr(env,'signed_in',lambda project,state: False)
+    monkeypatch.setattr(env.podman,'fixed_route',lambda docker: None)
+    monkeypatch.setattr(env.subprocess,'call',lambda command,**k: calls.append(command) or 0)
+    monkeypatch.setattr(env,'docker',lambda *a,**k: type('R',(),{'returncode':0})())
+    monkeypatch.setattr(env.sys,'stdin',type('T',(),{'isatty':lambda self: True})())
+    project=tmp_path/'p'
+    assert env.login(project,tmp_path/'state')==0  # jail codex --login
+    assert f'Open the printed URL in your browser on {place}. The sign-in' in capsys.readouterr().err
+    assert env.run('codex',project,tmp_path/'state',interactive=True)==0  # jail codex -i
+    assert f'Open the URL below in your browser on {place}.' in capsys.readouterr().err
+    assert len(calls)==2 and all(c==env.login_command(project,tmp_path/'state') for c in calls)
+    assert all(c[c.index('-L')+1]=='1455:127.0.0.1:1455' for c in calls)

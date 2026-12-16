@@ -1,15 +1,6 @@
 # Security model
 
-Jail limits what an AI coding agent can reach on your workstation and on the network when you run it in auto mode. The primary filesystem boundary is the project folder and the container's profile home: anything inside the project folder you open is writable by the agent, Git worktrees you add with `jail worktree add` are writable too, shared containers on the same profile share `/home/agent` (unless bound to the GitHub App broker), and other projects and host credentials stay outside the container unless you explicitly pass them in.
-
-## Table of contents
-
-- [Boundary summary](#boundary-summary)
-- [Filesystem and host boundaries](#filesystem-and-host-boundaries)
-- [Account and credential boundaries](#account-and-credential-boundaries)
-- [Network and inner sandbox](#network-and-inner-sandbox)
-- [Strict profiles](#strict-profiles)
-- [What stays in scope for the operator](#what-stays-in-scope-for-the-operator)
+Every file inside the project folder you open is writable by the agent, along with any Git worktree you approve with `jail worktree add` and the profile's shared home directory (`/home/agent`, unless the project uses the GitHub App broker). Other host directories, `~/.ssh`, host credentials, and the installed Jail controller stay outside the container unless you pass them in yourself, for example a folder with `--input` or credentials through `provider_env`. Even in a [strict profile](#strict-profiles) (`network_strict = true`), the model provider receives everything the agent sends it, and a process inside the container can call the model API directly to ask for provider-side tools unless your provider or gateway blocks them.
 
 ## Boundary summary
 
